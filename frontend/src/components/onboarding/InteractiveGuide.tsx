@@ -170,8 +170,8 @@ const ALL_PAGE_GUIDES: Record<string, GuideStep> = {
   ...ADVISER_PAGES
 };
 
-// Google Form URL for rating — replace with your actual form link
-const RATING_FORM_URL = 'https://forms.gle/xGsY2AYWBLzm8YLx6';
+// Google Form opened by the "Rate Us" button
+const RATING_FORM_URL = 'https://forms.gle/AXL1EWbyAk6QcHLs9';
 
 // ── Rate Us Button ─────────────────────────────────────────────────────────────
 export function RateUsButton() {
