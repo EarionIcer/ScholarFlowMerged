@@ -91,6 +91,10 @@ router.post('/tasks/:taskId/comments', authenticateToken, async (req: Request, r
             [insertResult.rows[0].id]
         );
 
+        // Push to live viewers right away, before the slower activity-log,
+        // notification and email work below, so the comment shows up instantly.
+        sseService.broadcastComment(taskId, result.rows[0]);
+
         // Log activity
         await activityService.log({
             organization_id: task.org_id,
@@ -145,7 +149,6 @@ router.post('/tasks/:taskId/comments', authenticateToken, async (req: Request, r
             }
         }
 
-        sseService.broadcastComment(taskId, result.rows[0]);
         res.status(201).json({ comment: result.rows[0] });
     } catch (error) {
         console.error('Error adding comment:', error);

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '@/lib/api/client';
+import { apiClient, getErrorMessage } from '@/lib/api/client';
 import { AlertTriangle, CheckCircle2, X, ClipboardList } from 'lucide-react';
 
 interface Conflict {
@@ -75,7 +75,7 @@ export default function ConflictResolutionDialog({ projectId, onClose }: Props) 
       setTimeout(() => setToast(''), 3000);
       await load();
     } catch (err: any) {
-      setToast(`Error: ${err.response?.data?.error || 'Resolution failed'}`);
+      setToast(`Error: ${getErrorMessage(err, "Couldn't resolve the conflict. Check your connection and try again.")}`);
     } finally {
       setResolving(null);
     }

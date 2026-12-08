@@ -73,6 +73,10 @@ io.on('connection', (socket) => {
 // Export io for use in other modules
 export { io };
 
+// Render (and most hosts) put one proxy in front of the app. Trusting it makes
+// req.ip the real client address, which the rate limiters fall back to.
+app.set('trust proxy', 1);
+
 // Middleware
 app.use(helmet());
 app.use(cors({

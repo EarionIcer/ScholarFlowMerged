@@ -1,6 +1,8 @@
 'use client';
 
-import { API_URL } from '@/lib/api/client';
+import apiClient, { getErrorMessage } from '@/lib/api/client';
+import { useCooldown, cooldownSecondsFromError } from '@/hooks/useCooldown';
+import CooldownNotice from '@/components/sync/CooldownNotice';
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import AppLayout from '@/components/layout/AppLayout';
@@ -73,6 +75,7 @@ export default function WorkspaceSyncPage() {
   const [driveSheets, setDriveSheets] = useState<DriveSheet[]>([]);
   const [syncedSheets, setSyncedSheets] = useState<SyncedSheet[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const syncCooldown = useCooldown();
   const [error, setError] = useState('');
 
   // Create workspace modal
@@ -127,11 +130,8 @@ export default function WorkspaceSyncPage() {
     }
 
     if (!user) {
-      fetch(`${API_URL}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${token}` }
-      })
-        .then(res => res.ok ? res.json() : Promise.reject('Auth failed'))
-        .then(data => {
+      apiClient.get('/auth/me')
+        .then(({ data }) => {
           const { organizations: orgs, ...userData } = data;
           setUser(userData);
           setOrganizations(orgs || []);
@@ -155,48 +155,37 @@ export default function WorkspaceSyncPage() {
     }
   }, [selectedWorkspace?.id]);
 
+  // All requests go through apiClient: auth header, 20s timeout, one automatic
+  // retry for dropped GETs, and plain-language errors via getErrorMessage.
+
   const fetchWorkspaces = async () => {
     if (!selectedOrg) return;
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/workspaces?organizationId=${selectedOrg.id}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
+      const { data } = await apiClient.get('/workspaces', { params: { organizationId: selectedOrg.id } });
       setWorkspaces(data.workspaces || []);
     } catch (err) {
       console.error('Error fetching workspaces:', err);
+      setError(getErrorMessage(err, "Couldn't load workspaces. Please refresh and try again."));
     }
   };
 
   const fetchWorkspaceDetails = async () => {
     if (!selectedWorkspace) return;
     try {
-      const token = localStorage.getItem('token');
-
-      const res = await fetch(`${API_URL}/api/workspaces/${selectedWorkspace.id}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
+      const { data } = await apiClient.get(`/workspaces/${selectedWorkspace.id}`);
       setSyncedSheets(data.sheets || []);
 
-      const sheetsRes = await fetch(`${API_URL}/api/workspaces/${selectedWorkspace.id}/drive-sheets`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const sheetsData = await sheetsRes.json();
+      const { data: sheetsData } = await apiClient.get(`/workspaces/${selectedWorkspace.id}/drive-sheets`);
       setDriveSheets(sheetsData.sheets || []);
     } catch (err) {
       console.error('Error fetching workspace details:', err);
+      setError(getErrorMessage(err, "Couldn't load this workspace. Please try again."));
     }
   };
 
   const fetchAllSheets = async () => {
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/sheets/list`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
+      const { data } = await apiClient.get('/sheets/list');
       setAllSheets(data.files || []);
     } catch (err) {
       console.error('Error fetching sheets:', err);
@@ -207,38 +196,23 @@ export default function WorkspaceSyncPage() {
     if (!newSheetName.trim() || !selectedWorkspace) return;
     setCreatingSheet(true);
     try {
-      const token = localStorage.getItem('token');
       // Use the template endpoint which creates proper task headers and moves to folder
-      const res = await fetch(`${API_URL}/api/sheets/create-template`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          title: newSheetName.trim(),
-          folderId: selectedWorkspace.root_folder_id, // Move to workspace folder
-          workspaceId: selectedWorkspace.id
-        })
+      const { data } = await apiClient.post('/sheets/create-template', {
+        title: newSheetName.trim(),
+        folderId: selectedWorkspace.root_folder_id, // Move to workspace folder
+        workspaceId: selectedWorkspace.id
       });
-
-      if (res.ok) {
-        const data = await res.json();
-        setSelectedSheetId(data.spreadsheet.id);
-        setSelectedSheetName(data.spreadsheet.name);
-        setCreateNewSheet(false);
-        setNewSheetName('');
-        // Refresh sheet lists
-        await fetchAllSheets();
-        // Also refresh workspace details to pick up the new sheet
-        await fetchWorkspaceDetails();
-      } else {
-        const errData = await res.json();
-        setError(errData.error || 'Failed to create sheet');
-      }
+      setSelectedSheetId(data.spreadsheet.id);
+      setSelectedSheetName(data.spreadsheet.name);
+      setCreateNewSheet(false);
+      setNewSheetName('');
+      // Refresh sheet lists
+      await fetchAllSheets();
+      // Also refresh workspace details to pick up the new sheet
+      await fetchWorkspaceDetails();
     } catch (err) {
       console.error('Error creating sheet:', err);
-      setError('Failed to create sheet');
+      setError(getErrorMessage(err, "Couldn't create the sheet. Check your connection and try again."));
     } finally {
       setCreatingSheet(false);
     }
@@ -246,11 +220,9 @@ export default function WorkspaceSyncPage() {
 
   const fetchDriveFolders = async () => {
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/drive/files?q=mimeType='application/vnd.google-apps.folder'`, {
-        headers: { Authorization: `Bearer ${token}` }
+      const { data } = await apiClient.get('/drive/files', {
+        params: { q: "mimeType='application/vnd.google-apps.folder'" }
       });
-      const data = await res.json();
       setDriveFolders(data.files || []);
     } catch (err) {
       console.error('Error fetching folders:', err);
@@ -261,28 +233,16 @@ export default function WorkspaceSyncPage() {
     if (!newFolderInput.trim()) return;
     setCreatingFolder(true);
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/drive/folder`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ name: newFolderInput.trim() })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        setNewFolderId(data.folder.id);
-        setNewFolderName(data.folder.name);
-        setCreateNewFolder(false);
-        setNewFolderInput('');
-        // Refresh folder list
-        await fetchDriveFolders();
-      }
+      const { data } = await apiClient.post('/drive/folder', { name: newFolderInput.trim() });
+      setNewFolderId(data.folder.id);
+      setNewFolderName(data.folder.name);
+      setCreateNewFolder(false);
+      setNewFolderInput('');
+      // Refresh folder list
+      await fetchDriveFolders();
     } catch (err) {
       console.error('Error creating folder:', err);
-      setError('Failed to create folder');
+      setError(getErrorMessage(err, "Couldn't create the folder. Check your connection and try again."));
     } finally {
       setCreatingFolder(false);
     }
@@ -291,75 +251,57 @@ export default function WorkspaceSyncPage() {
   const createWorkspace = async () => {
     if (!newFolderId || !newFolderName || !selectedOrg) return;
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/workspaces`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          organizationId: selectedOrg.id,
-          folderId: newFolderId,
-          folderName: newFolderName
-        })
+      await apiClient.post('/workspaces', {
+        organizationId: selectedOrg.id,
+        folderId: newFolderId,
+        folderName: newFolderName
       });
-
-      if (res.ok) {
-        setShowCreateModal(false);
-        setNewFolderId('');
-        setNewFolderName('');
-        fetchWorkspaces();
-      }
+      setShowCreateModal(false);
+      setNewFolderId('');
+      setNewFolderName('');
+      fetchWorkspaces();
     } catch (err) {
       console.error('Error creating workspace:', err);
-      setError('Failed to create workspace');
+      setError(getErrorMessage(err, "Couldn't create the workspace. Check your connection and try again."));
     }
   };
 
   const connectSheet = async () => {
     if (!selectedWorkspace || !selectedSheetId) return;
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/workspaces/${selectedWorkspace.id}/connect-sheet`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          sheetId: selectedSheetId,
-          sheetName: selectedSheetName
-        })
+      await apiClient.post(`/workspaces/${selectedWorkspace.id}/connect-sheet`, {
+        sheetId: selectedSheetId,
+        sheetName: selectedSheetName
       });
-
-      if (res.ok) {
-        setShowConnectSheet(false);
-        setSelectedSheetId('');
-        setSelectedSheetName('');
-        fetchWorkspaceDetails();
-        fetchWorkspaces();
-      }
+      setShowConnectSheet(false);
+      setSelectedSheetId('');
+      setSelectedSheetName('');
+      fetchWorkspaceDetails();
+      fetchWorkspaces();
     } catch (err) {
       console.error('Error connecting sheet:', err);
-      setError('Failed to connect sheet');
+      setError(getErrorMessage(err, "Couldn't connect the sheet. Check your connection and try again."));
     }
   };
 
   const syncWorkspace = async () => {
-    if (!selectedWorkspace) return;
+    if (!selectedWorkspace || syncing || syncCooldown.active) return;
     setSyncing(true);
+    setError('');
     try {
-      const token = localStorage.getItem('token');
-      await fetch(`${API_URL}/api/workspaces/${selectedWorkspace.id}/sync`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      const { data } = await apiClient.post(`/workspaces/${selectedWorkspace.id}/sync`);
       fetchWorkspaceDetails();
       fetchWorkspaces();
+      // The server enforces a cooldown after each sync; show it right away
+      syncCooldown.start(data?.cooldownSeconds ?? 0);
     } catch (err) {
-      console.error('Error syncing:', err);
-      setError('Sync failed');
+      const wait = cooldownSecondsFromError(err);
+      if (wait !== null) {
+        syncCooldown.start(wait);
+      } else {
+        console.error('Error syncing:', err);
+        setError(getErrorMessage(err, "Couldn't sync. Check your connection and try again."));
+      }
     } finally {
       setSyncing(false);
     }
@@ -368,37 +310,24 @@ export default function WorkspaceSyncPage() {
   const deleteWorkspace = async (id: string) => {
     if (!confirm('Delete this workspace? All synced data will be removed.')) return;
     try {
-      const token = localStorage.getItem('token');
-      await fetch(`${API_URL}/api/workspaces/${id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      await apiClient.delete(`/workspaces/${id}`);
       setSelectedWorkspace(null);
       fetchWorkspaces();
     } catch (err) {
       console.error('Error deleting workspace:', err);
+      setError(getErrorMessage(err, "Couldn't delete the workspace. Please try again."));
     }
   };
 
   const deleteSyncedSheet = async (sheetId: string) => {
     if (!confirm('Remove this synced sheet? Tasks synced from this sheet will be deleted.')) return;
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/workspaces/sheets/${sheetId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-
-      if (res.ok) {
-        fetchWorkspaceDetails();
-        fetchWorkspaces();
-      } else {
-        const data = await res.json();
-        setError(data.error || 'Failed to delete synced sheet');
-      }
+      await apiClient.delete(`/workspaces/sheets/${sheetId}`);
+      fetchWorkspaceDetails();
+      fetchWorkspaces();
     } catch (err) {
       console.error('Error deleting synced sheet:', err);
-      setError('Failed to delete synced sheet');
+      setError(getErrorMessage(err, "Couldn't remove the synced sheet. Please try again."));
     }
   };
 
@@ -408,20 +337,11 @@ export default function WorkspaceSyncPage() {
     setError('');
     setImportSuccess('');
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/workspaces/sheets/${sheetId}/import-teams`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setImportSuccess(`Imported ${data.teamsCreated} teams with ${data.membersCreated} members! Go to the Boards page to see them.`);
-      } else {
-        setError(data.error || 'Failed to import teams');
-      }
+      const { data } = await apiClient.post(`/workspaces/sheets/${sheetId}/import-teams`);
+      setImportSuccess(`Imported ${data.teamsCreated} teams with ${data.membersCreated} members! Go to the Boards page to see them.`);
     } catch (err) {
       console.error('Error importing teams:', err);
-      setError('Failed to import teams from sheet');
+      setError(getErrorMessage(err, "Couldn't import teams from the sheet. Please try again."));
     } finally {
       setImportingSheetId(null);
     }
@@ -555,14 +475,17 @@ export default function WorkspaceSyncPage() {
                   </div>
                   <div className="flex items-center gap-2">
                     {permissions.canSyncWorkspace && (
-                      <button
-                        onClick={syncWorkspace}
-                        disabled={syncing}
-                        className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 transition"
-                      >
-                        <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
-                        {syncing ? 'Syncing...' : 'Sync Now'}
-                      </button>
+                      <>
+                        <CooldownNotice seconds={syncCooldown.remaining} />
+                        <button
+                          onClick={syncWorkspace}
+                          disabled={syncing || syncCooldown.active}
+                          className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 transition"
+                        >
+                          <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+                          {syncing ? 'Syncing...' : 'Sync Now'}
+                        </button>
+                      </>
                     )}
                     {permissions.canConnectSheet && (
                       <button

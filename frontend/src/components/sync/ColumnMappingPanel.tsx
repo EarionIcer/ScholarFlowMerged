@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '@/lib/api/client';
+import { apiClient, getErrorMessage } from '@/lib/api/client';
 import { Columns, Plus, Trash2, Save, Eye, AlertCircle, CheckCircle2 } from 'lucide-react';
 
 const KANBAN_COLUMNS = ['todo', 'in_progress', 'review', 'done', 'blocked'];
@@ -77,16 +77,23 @@ export default function ColumnMappingPanel({ projectId, syncedSheetId, sheetColu
     setErrors([]);
     setSaving(true);
     try {
-      await apiClient.post('/column-mappings', {
+      // Saving replaces the whole mapping set, so repeating it is harmless:
+      // safe to retry once if the first attempt is dropped.
+      const res = await apiClient.post('/column-mappings', {
         project_id: projectId,
         synced_sheet_id: syncedSheetId || null,
         mappings: mappings.filter(m => m.sheet_column)
-      });
+      }, { retryOnce: true });
+      // Show exactly what the server stored (with ids), so the list matches the database
+      const saved = res.data?.mappings;
+      if (Array.isArray(saved) && saved.length > 0) {
+        setMappings(saved.map((m: any) => ({ id: m.id, sheet_column: m.sheet_column, kanban_column: m.kanban_column })));
+      }
       setSuccess('Mappings saved successfully');
       onSaved?.();
       setTimeout(() => setSuccess(''), 3000);
     } catch (err: any) {
-      const details = err.response?.data?.details || [err.response?.data?.error || 'Save failed'];
+      const details = err.response?.data?.details || [getErrorMessage(err, "Couldn't save the mappings. Check your connection and try again.")];
       setErrors(details);
     } finally {
       setSaving(false);

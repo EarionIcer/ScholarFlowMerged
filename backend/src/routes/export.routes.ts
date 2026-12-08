@@ -5,6 +5,67 @@ import logger from '../config/logger';
 
 const router = Router();
 
+// Formats allowed by the report_history CHECK constraint (migration 064).
+// The Reports panel offers pdf and docx; google_doc is kept for GoogleDocsService.
+const REPORT_FORMATS = ['pdf', 'docx', 'google_doc'];
+const REPORT_TYPES = ['sprint_summary', 'team_performance', 'task_status', 'dependency_report', 'custom'];
+
+/**
+ * Loads the tasks (and, for dependency reports, the dependency links) a report
+ * is built from. Shared by report generation and by re-downloading a report
+ * from history, so both produce the same content.
+ */
+async function gatherReportData(
+  projectId: string,
+  reportType: string,
+  dateRangeStart?: string | null,
+  dateRangeEnd?: string | null
+) {
+  // Assignees live in task_assignees junction table, not a column on tasks
+  let taskQuery = `SELECT t.id, t.title, t.status, t.priority, t.wbs_code, t.due_date,
+                          t.progress_percent, t.estimated_hours, t.actual_hours,
+                          t.start_date, t.created_at, t.updated_at,
+                          u_primary.name as assigned_to_name,
+                          array_agg(DISTINCT u.name) FILTER (WHERE u.name IS NOT NULL) as assignee_names
+                   FROM tasks t
+                   LEFT JOIN users u_primary ON u_primary.id = t.assigned_to
+                   LEFT JOIN task_assignees ta ON ta.task_id = t.id
+                   LEFT JOIN users u ON u.id = ta.user_id
+                   WHERE t.project_id = $1`;
+  const taskParams: any[] = [projectId];
+  let pCount = 1;
+
+  if (dateRangeStart) { pCount++; taskQuery += ` AND t.created_at >= $${pCount}::date`; taskParams.push(dateRangeStart); }
+  // "Date To" is inclusive: include every task created on that day, not just up to midnight
+  if (dateRangeEnd)   { pCount++; taskQuery += ` AND t.created_at < ($${pCount}::date + INTERVAL '1 day')`; taskParams.push(dateRangeEnd); }
+
+  taskQuery += ` GROUP BY t.id, u_primary.name
+                 ORDER BY
+                   CASE WHEN t.wbs_code ~ '^\\d+$' THEN t.wbs_code::integer ELSE NULL END NULLS LAST,
+                   t.wbs_code NULLS LAST, t.created_at`;
+
+  const tasksResult = await query(taskQuery, taskParams);
+
+  // For dependency reports fetch the actual links between tasks
+  let dependencies: any[] = [];
+  if (reportType === 'dependency_report') {
+    const depsResult = await query(
+      `SELECT td.dependency_type,
+              ta.title AS from_title, ta.wbs_code AS from_wbs, ta.status AS from_status,
+              tb.title AS to_title,   tb.wbs_code AS to_wbs,   tb.status AS to_status
+       FROM task_dependencies td
+       JOIN tasks ta ON td.depends_on_task_id = ta.id
+       JOIN tasks tb ON td.task_id            = tb.id
+       WHERE ta.project_id = $1
+       ORDER BY ta.wbs_code NULLS LAST, tb.wbs_code NULLS LAST`,
+      [projectId]
+    );
+    dependencies = depsResult.rows;
+  }
+
+  return { tasks: tasksResult.rows, dependencies };
+}
+
 // GET /api/export/reports?project_id= — report history
 router.get('/export/reports', authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
@@ -28,6 +89,25 @@ router.get('/export/reports', authenticateToken, async (req: AuthRequest, res: R
   }
 });
 
+// GET /api/export/reports/:id/data — data for re-downloading a past report.
+// Uses the report's saved type and filters and does NOT add a history row
+// (re-downloading used to call /export/generate, which created a duplicate).
+router.get('/export/reports/:id/data', authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await query(`SELECT * FROM report_history WHERE id = $1`, [req.params.id]);
+    const report = result.rows[0];
+    if (!report) return res.status(404).json({ error: 'Report not found' });
+
+    const { tasks, dependencies } = await gatherReportData(
+      report.project_id, report.report_type, report.date_range_start, report.date_range_end
+    );
+    res.json({ report, data: { tasks, dependencies, title: report.title } });
+  } catch (error) {
+    logger.error('Error fetching report data:', error);
+    res.status(500).json({ error: 'Failed to load report data' });
+  }
+});
+
 // POST /api/export/generate — generate a report
 router.post('/export/generate', authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
@@ -40,47 +120,24 @@ router.post('/export/generate', authenticateToken, async (req: AuthRequest, res:
     if (!project_id || !report_type || !format) {
       return res.status(400).json({ error: 'project_id, report_type, and format are required' });
     }
+    if (!REPORT_FORMATS.includes(format)) {
+      return res.status(400).json({ error: `Unsupported format "${format}". Use one of: ${REPORT_FORMATS.join(', ')}` });
+    }
+    if (!REPORT_TYPES.includes(report_type)) {
+      return res.status(400).json({ error: `Unknown report type "${report_type}"` });
+    }
 
-    // Gather report data — assignees live in task_assignees junction table, not a column on tasks
-    let taskQuery = `SELECT t.id, t.title, t.status, t.priority, t.wbs_code, t.due_date,
-                            t.progress_percent, t.estimated_hours, t.actual_hours,
-                            t.start_date, t.created_at, t.updated_at,
-                            u_primary.name as assigned_to_name,
-                            array_agg(DISTINCT u.name) FILTER (WHERE u.name IS NOT NULL) as assignee_names
-                     FROM tasks t
-                     LEFT JOIN users u_primary ON u_primary.id = t.assigned_to
-                     LEFT JOIN task_assignees ta ON ta.task_id = t.id
-                     LEFT JOIN users u ON u.id = ta.user_id
-                     WHERE t.project_id = $1`;
-    const taskParams: any[] = [project_id];
-    let pCount = 1;
+    const { tasks, dependencies } = await gatherReportData(project_id, report_type, date_range_start, date_range_end);
 
-    if (date_range_start) { pCount++; taskQuery += ` AND t.created_at >= $${pCount}`; taskParams.push(date_range_start); }
-    if (date_range_end)   { pCount++; taskQuery += ` AND t.created_at <= $${pCount}`; taskParams.push(date_range_end); }
-
-    taskQuery += ` GROUP BY t.id, u_primary.name
-                   ORDER BY
-                     CASE WHEN t.wbs_code ~ '^\\d+$' THEN t.wbs_code::integer ELSE NULL END NULLS LAST,
-                     t.wbs_code NULLS LAST, t.created_at`;
-
-    const tasksResult = await query(taskQuery, taskParams);
-    const tasks = tasksResult.rows;
-
-    // For dependency reports fetch the actual links between tasks
-    let dependencies: any[] = [];
-    if (report_type === 'dependency_report') {
-      const depsResult = await query(
-        `SELECT td.dependency_type,
-                ta.title AS from_title, ta.wbs_code AS from_wbs, ta.status AS from_status,
-                tb.title AS to_title,   tb.wbs_code AS to_wbs,   tb.status AS to_status
-         FROM task_dependencies td
-         JOIN tasks ta ON td.depends_on_task_id = ta.id
-         JOIN tasks tb ON td.task_id            = tb.id
-         WHERE ta.project_id = $1
-         ORDER BY ta.wbs_code NULLS LAST, tb.wbs_code NULLS LAST`,
-        [project_id]
-      );
-      dependencies = depsResult.rows;
+    // Nothing to report: say so plainly instead of producing an empty file,
+    // and don't record an empty report in the history.
+    if (tasks.length === 0) {
+      return res.status(400).json({
+        code: 'NO_TASKS',
+        error: (date_range_start || date_range_end)
+          ? 'No tasks in the selected date range'
+          : 'This project has no tasks yet'
+      });
     }
 
     const reportTitle = title || `${report_type.replace(/_/g, ' ')} – ${new Date().toLocaleDateString()}`;

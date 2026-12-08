@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import { AuthRequest, authenticateToken } from '../middleware/auth.middleware';
 import { query } from '../config/database';
 import logger from '../config/logger';
+import { broadcastTaskChanged } from '../services/taskBroadcast.service';
 
 const router = Router();
 
@@ -113,6 +114,9 @@ router.post('/conflicts/resolve', authenticateToken, async (req: AuthRequest, re
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
       [task_id, project_id, field_name, sheet_value, kanban_value, merged_value || null, resolution, userId]
     );
+
+    // Other open boards show the resolved status / due date without a reload
+    await broadcastTaskChanged(task_id);
 
     res.json({ success: true, applied_value: appliedValue });
   } catch (error) {

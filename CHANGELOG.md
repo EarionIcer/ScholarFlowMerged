@@ -5,6 +5,181 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased] — 2026-12-08 · Notify Members About Tasks They Get When Joining
+
+### Join Codes — "New Task Assigned" Alerts on Join
+
+**Problem**
+Redeeming a join code linked to a project added the user to `project_members` and
+assigned them to every task in that project, but sent no notification, so new
+members never saw a "New Task Assigned" alert for the work they had just received.
+
+**Changed**
+- `backend/src/routes/join-code.routes.ts` — `POST /api/join-codes/redeem`: the app-task
+  `INSERT INTO task_assignees … SELECT` now uses `RETURNING task_id` plus the task's
+  title, status and due date, so only assignments that are actually new come back
+  (`ON CONFLICT DO NOTHING` returns nothing for tasks the user already had). For those,
+  skipping `done`, `completed` and `archived` tasks, it calls
+  `notificationService.notifyTaskAssignment` for at most 5 tasks, earliest due date
+  first. The "assigned by" name is the join code's creator (`org_join_codes.created_by`
+  → `users.name`), falling back to the project name. The step is wrapped in
+  `try/catch` and only logs errors, so joining never fails because of it. Sheet-task
+  assignment, other join paths and the notification service are unchanged.
+
+**Result**
+A new member's bell shows up to 5 "New Task Assigned" notifications as soon as they
+join, delivered live by the existing SSE push. Redeeming again creates none (an
+existing member is refused before any assignment, and repeat assignments return no rows).
+
+---
+
+## [Unreleased] — 2026-12-04 · Re-test Refactoring (Parts A–D)
+
+Fixes for the three problems found in the October 2026 user acceptance testing
+(30 respondents, 92.4% overall task success), ahead of the December 9–10 re-test:
+report export (Manager T7, 73.3%), screens not updating after saves (9 of 15 fail
+reasons), and missed sync-cooldown / notification feedback (Manager T2, Member T4).
+Plus rate limits before release.
+
+### Part A — Report Export as PDF and Word (DOCX)
+
+**Problem**
+The format toggle offered PDF and Google Doc; the Google Doc help text promised a
+Word fallback the code never produced; the `docx` package was installed but unused.
+Users could not tell when a report was ready, re-downloading from history created a
+duplicate entry and always produced a PDF, the Dependency Report never listed its
+links, an empty date range downloaded an empty file, and "Date To" excluded that day.
+
+**Changed**
+- `frontend/src/lib/reports/` (new) — `reportModel.ts` builds each report type
+  (Sprint Summary, Team Performance, Task Status, Dependency Report, Custom) once as
+  headings, notes and tables, now with a summary stats row on every type.
+  `renderPdf.ts` (jspdf) and `renderDocx.ts` (`docx`, loaded with `import('docx')`)
+  draw that same model, so both formats carry the same content. DOCX: landscape US
+  Letter, Calibri, `#1E40AF` headings, header row repeated on each page, "Page X of Y"
+  footer. `download.ts` builds the file and triggers the download.
+- `frontend/src/components/reports/ReportExportPanel.tsx` — formats are PDF (default)
+  and Word (.docx); Google Doc removed from the toggle (`GoogleDocsService` untouched).
+  Success banner at the top of the panel with file name, format and a Download button
+  that saves the same file again. Failure banner in plain words (e.g. "No tasks in the
+  selected date range", "Report could not be generated") with Try again. History rows
+  re-download in their own format via `GET /export/reports/:id/data` (no duplicate
+  rows, saved filters kept), with Regenerate on failure. Help text matches behaviour.
+- `backend/src/routes/export.routes.ts` — accepts only `pdf`, `docx`, `google_doc`
+  (400 otherwise) and known report types; returns 400 `NO_TASKS` instead of recording
+  an empty report; shared `gatherReportData()`; inclusive "Date To".
+- `backend/src/services/migration.service.ts` — migration `064_report_history_docx_format`
+  replaces the `report_history.format` CHECK with `('pdf','docx','google_doc')`.
+  Reference copy: `backend/src/migrations/040_report_history_docx_format.sql` (the
+  runner applies the inline list, not the `.sql` files).
+
+**Result**
+A manager can download any report as PDF or Word with identical content, always sees
+whether it worked, can download it again from the banner or history in the original
+format, and gets a clear message when the range has no tasks.
+
+---
+
+### Part B — Screens Update After Saves; Fewer First-Attempt Failures
+
+**Problem**
+Results often appeared only after a refresh. Comments needed a reload; live (SSE)
+streams closed for good on their first error; dependency, mapping and conflict saves
+did not refresh what the user was looking at, and other users' boards never heard
+about them. `apiClient` had no timeout or retry, and many screens called `fetch`
+directly and swallowed errors, so failures looked like nothing happened.
+
+**Added**
+- `frontend/src/hooks/useEventStream.ts` — reconnecting SSE hook (backoff, re-fetch on
+  reconnect), `useLiveRefetch()` and `getAuthToken()`.
+- `backend/src/services/taskBroadcast.service.ts` — `broadcastTaskChanged()` re-reads a
+  task and sends `task_updated` on `/api/sse/tasks/:orgId`.
+
+**Changed**
+- Comments: `CommentSection.tsx` and `TaskTimeline.tsx` subscribe to
+  `/api/sse/comments/:taskId` while mounted, add the user's own comment immediately,
+  de-duplicate by id and show errors. `boards/page.tsx` de-duplicates its POST path
+  against the stream (no more double comments) and shows posting errors.
+  `comment.routes.ts` sends the live event before the slower notification/email work.
+- Saves: `dependency.routes.ts` (create/delete) and `conflict.routes.ts` (resolve)
+  broadcast `task_updated`. `DependencyDialog` refreshes its parent via `onChanged`;
+  `ColumnMappingPanel` shows the mappings the server stored; the conflict list already
+  re-fetched. Task views (Manager/Admin/Member), the board and the Gantt chart refresh
+  live on task events. Integrations reloads the sheets and conflict panels after a sync.
+  Create/Save buttons show "Creating…"/"Saving…" and are disabled while in flight.
+- `frontend/src/lib/api/client.ts` — 20 s timeout (120 s for sync, import, report and AI
+  writes); retries once after ~1 s on network error, timeout or 502/503/504, for GETs
+  and requests marked `retryOnce` (set on the column-mapping save, which replaces the
+  whole set). Comment, dependency and conflict saves are not retried, because a retry
+  after a slow-but-successful first attempt would duplicate them. New
+  `getErrorMessage()` gives plain messages ("Couldn't reach the server. Check your
+  connection and try again.").
+- `app/workspace-sync/page.tsx` and `app/synced-tasks/page.tsx` — all raw `fetch` calls
+  moved to `apiClient`, with visible error messages. (Boards, reports and Gantt already
+  used `apiClient`.)
+
+**Result**
+Comments, dependencies, resolved conflicts and saved mappings appear without a reload,
+including on other users' open screens. A dropped request recovers by itself; a real
+failure shows a short message instead of nothing.
+
+---
+
+### Part C — Sync Cooldown Always Enforced; Visible Countdown; Notification Read State
+
+**Problem**
+`POST /api/workspaces/:id/sync` had no cooldown, and `/sync/trigger` checked the last
+sync and recorded the new one in separate steps, so two quick clicks could both run.
+The cooldown showed only as small "Wait Ns" text or a popup. Marking one notification
+read always failed (the bell sent `POST`, the route is `PATCH`) and the badge only
+cleared after the server replied.
+
+**Changed**
+- `backend/src/services/syncCooldown.service.ts` (new) — one 30-second cooldown helper
+  for both routes: inside a transaction holding a per-scope advisory lock it checks the
+  last manual sync and inserts an `in_progress` row before any work, then finalises it
+  (cooldown counts from completion). Per project for `/sync/trigger`, per workspace for
+  `/workspaces/:id/sync`; both answer 429 `{ remainingSeconds }` and return
+  `cooldownSeconds` on success. Crashed syncs are marked failed; stale `in_progress`
+  rows stop blocking after 10 minutes. Migration `065_sync_logs_workspace_cooldown`
+  ensures the columns and indexes it uses.
+- `frontend/src/hooks/useCooldown.ts` + `components/sync/CooldownNotice.tsx` (new) —
+  ticking countdown and a large amber "Sync available in N s" notice
+  (`text-base font-semibold`, dark text on light amber).
+- `SyncControlPanel.tsx` — Sync Now disabled while syncing and during the cooldown,
+  countdown beside it, double-click guard; popup removed. The board's Re-sync, the
+  workspace-sync page and synced-tasks page show the same countdown on 429 or after a sync.
+- `NotificationBell.tsx` — `w-6 h-6` bell, larger badge; unread items stay highlighted
+  when the dropdown opens; a full-width "Mark all as read" button tops the list; both
+  mark-as-read actions update the badge immediately and re-sync if the server fails;
+  single mark-as-read uses `PATCH`; clicking a notification opens `/tasks/:id`.
+
+**Result**
+A second sync within 30 seconds is refused by the server whichever button is used, and
+users see exactly how long to wait. The badge clears the moment Mark all as read is
+clicked.
+
+---
+
+### Part D — Rate Limits
+
+**Problem**
+Every limiter was set to `max: 99999`, the app did not trust Render's proxy (so
+`req.ip` was the proxy), and SSE streams counted against the API limit.
+
+**Changed**
+- `backend/src/middleware/rateLimit.middleware.ts` — `apiLimiter` 300/min, `aiLimiter`
+  20/min, both keyed by the verified signed-in user (IP when anonymous) so testers on
+  one shared network don't throttle each other; `/api/sse/*` skipped. `authLimiter`
+  30/min per IP, counting failed attempts only.
+- `backend/src/server.ts` — `app.set('trust proxy', 1)`.
+
+**Result**
+Real limits are back without risking lockouts when a whole class uses the app from one
+network. `DISABLE_RATE_LIMIT=true` still turns them off.
+
+---
+
 ## [Unreleased] — 2026-09-14 · Task Visibility by Role, Roster Rename, Archive/Recycle & File-to-Description
 
 Six stakeholder revisions tightening task visibility, sidebar clarity, the archive

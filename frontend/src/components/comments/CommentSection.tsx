@@ -1,6 +1,7 @@
 "use client"
 
-import { API_URL } from '@/lib/api/client'
+import apiClient, { getErrorMessage } from '@/lib/api/client'
+import { useEventStream } from '@/hooks/useEventStream'
 import { useState, useEffect } from 'react'
 import { MessageSquare, Send, Trash2, User } from 'lucide-react'
 
@@ -18,30 +19,44 @@ interface CommentSectionProps {
     currentUserId?: string
 }
 
+// The API stores the text in `comment`; older callers used `content`.
+const normalize = (c: any): Comment => ({ ...c, content: c.content ?? c.comment ?? '' })
+
 export default function CommentSection({ taskId, currentUserId }: CommentSectionProps) {
     const [comments, setComments] = useState<Comment[]>([])
     const [newComment, setNewComment] = useState('')
     const [isLoading, setIsLoading] = useState(true)
     const [isSubmitting, setIsSubmitting] = useState(false)
+    const [error, setError] = useState<string | null>(null)
 
     useEffect(() => {
+        setComments([])
+        setIsLoading(true)
         fetchComments()
     }, [taskId])
 
+    // Adds a comment unless it is already listed: the same comment can arrive
+    // from our own POST response and from the live stream.
+    const addComment = (raw: any) => {
+        if (!raw?.id) return
+        const comment = normalize(raw)
+        setComments(prev => prev.some(c => c.id === comment.id) ? prev : [...prev, comment])
+    }
+
+    // Live comments for this task: subscribes while mounted, switches stream
+    // when taskId changes, closes on unmount, and reconnects after drops
+    // (re-fetching anything missed while disconnected).
+    useEventStream(taskId ? `comments/${taskId}` : null, {
+        comment: addComment,
+    }, () => fetchComments())
+
     const fetchComments = async () => {
         try {
-            const token = localStorage.getItem('token')
-            const response = await fetch(
-                `${API_URL}/api/tasks/${taskId}/comments`,
-                { headers: { 'Authorization': `Bearer ${token}` } }
-            )
-
-            if (response.ok) {
-                const data = await response.json()
-                setComments(data.comments || [])
-            }
-        } catch (error) {
-            console.error('Error fetching comments:', error)
+            const res = await apiClient.get(`/tasks/${taskId}/comments`)
+            setComments((res.data.comments || []).map(normalize))
+        } catch (err) {
+            console.error('Error fetching comments:', err)
+            setError(getErrorMessage(err, "Couldn't load comments. Please try again."))
         } finally {
             setIsLoading(false)
         }
@@ -52,44 +67,28 @@ export default function CommentSection({ taskId, currentUserId }: CommentSection
         if (!newComment.trim() || isSubmitting) return
 
         setIsSubmitting(true)
+        setError(null)
         try {
-            const token = localStorage.getItem('token')
-            const response = await fetch(
-                `${API_URL}/api/tasks/${taskId}/comments`,
-                {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${token}`
-                    },
-                    body: JSON.stringify({ content: newComment.trim() })
-                }
-            )
-
-            if (response.ok) {
-                setNewComment('')
-                fetchComments()
-            }
-        } catch (error) {
-            console.error('Error adding comment:', error)
+            const res = await apiClient.post(`/tasks/${taskId}/comments`, { comment: newComment.trim() })
+            setNewComment('')
+            // Show it right away instead of waiting for the stream or a re-fetch
+            addComment(res.data?.comment)
+        } catch (err) {
+            console.error('Error adding comment:', err)
+            setError(getErrorMessage(err, "Couldn't post your comment. Check your connection and try again."))
         } finally {
             setIsSubmitting(false)
         }
     }
 
     const handleDelete = async (commentId: string) => {
+        setError(null)
         try {
-            const token = localStorage.getItem('token')
-            await fetch(
-                `${API_URL}/api/comments/${commentId}`,
-                {
-                    method: 'DELETE',
-                    headers: { 'Authorization': `Bearer ${token}` }
-                }
-            )
-            fetchComments()
-        } catch (error) {
-            console.error('Error deleting comment:', error)
+            await apiClient.delete(`/comments/${commentId}`)
+            setComments(prev => prev.filter(c => c.id !== commentId))
+        } catch (err) {
+            console.error('Error deleting comment:', err)
+            setError(getErrorMessage(err, "Couldn't delete the comment. Please try again."))
         }
     }
 
@@ -151,6 +150,9 @@ export default function CommentSection({ taskId, currentUserId }: CommentSection
 
             {/* Add Comment Form */}
             <form onSubmit={handleSubmit} className="p-3 border-t border-gray-200 bg-gray-50">
+                {error && (
+                    <p role="alert" className="mb-2 text-xs text-red-600">{error}</p>
+                )}
                 <div className="flex gap-2">
                     <input
                         type="text"

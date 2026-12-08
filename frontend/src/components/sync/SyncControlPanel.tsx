@@ -1,7 +1,9 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
-import { apiClient } from '@/lib/api/client';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { apiClient, getErrorMessage } from '@/lib/api/client';
+import { useCooldown, cooldownSecondsFromError } from '@/hooks/useCooldown';
+import CooldownNotice from './CooldownNotice';
 import { RefreshCw, Clock, AlertCircle, CheckCircle2, History } from 'lucide-react';
 
 interface SyncLog {
@@ -15,26 +17,28 @@ interface SyncLog {
 
 interface Props {
   projectId: string;
+  /** Called after a sync completes so sibling panels can reload their data. */
+  onSynced?: () => void;
 }
 
-export default function SyncControlPanel({ projectId }: Props) {
-  const [onCooldown, setOnCooldown] = useState(false);
-  const [remainingSeconds, setRemainingSeconds] = useState(0);
+export default function SyncControlPanel({ projectId, onSynced }: Props) {
+  const cooldown = useCooldown();
   const [lastSync, setLastSync] = useState<any>(null);
   const [syncing, setSyncing] = useState(false);
+  // Guards against a fast double click sending two requests before the
+  // disabled state has rendered
+  const inFlight = useRef(false);
   const [logs, setLogs] = useState<SyncLog[]>([]);
   const [showLogs, setShowLogs] = useState(false);
-  const [showWarning, setShowWarning] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const loadStatus = useCallback(async () => {
     try {
       const res = await apiClient.get(`/sync/status?project_id=${projectId}`);
-      setOnCooldown(res.data.onCooldown);
-      setRemainingSeconds(res.data.remainingSeconds);
       setLastSync(res.data.lastSync);
+      cooldown.start(res.data.onCooldown ? res.data.remainingSeconds : 0);
     } catch {}
-  }, [projectId]);
+  }, [projectId, cooldown.start]);
 
   const loadLogs = useCallback(async () => {
     try {
@@ -48,53 +52,37 @@ export default function SyncControlPanel({ projectId }: Props) {
     loadLogs();
   }, [loadStatus, loadLogs]);
 
-  // Countdown timer
-  useEffect(() => {
-    if (!onCooldown || remainingSeconds <= 0) return;
-    const interval = setInterval(() => {
-      setRemainingSeconds(s => {
-        if (s <= 1) {
-          setOnCooldown(false);
-          clearInterval(interval);
-          return 0;
-        }
-        return s - 1;
-      });
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [onCooldown, remainingSeconds]);
-
-  const handleSyncClick = () => {
-    if (onCooldown) {
-      setShowWarning(true);
-      return;
-    }
-    triggerSync();
-  };
-
   const triggerSync = async () => {
+    if (inFlight.current || cooldown.active) return;
+    inFlight.current = true;
     setSyncing(true);
     setFeedback(null);
     try {
       const res = await apiClient.post('/sync/trigger', { project_id: projectId });
       const count = res.data.syncedCount ?? 0;
       setFeedback({
-        type: 'success',
-        message: count === 0
-          ? (res.data.message || 'No sheets are connected to this project yet.')
-          : `Sync complete — ${count} sheet(s) synced`
+        type: res.data.success === false ? 'error' : 'success',
+        message: res.data.success === false
+          ? `Sync finished with an error: ${res.data.error || 'unknown error'}`
+          : count === 0
+            ? (res.data.message || 'No sheets are connected to this project yet.')
+            : `Sync complete — ${count} sheet(s) synced`
       });
+      // Start the countdown immediately; loadStatus confirms it from the server
+      cooldown.start(res.data.cooldownSeconds ?? 0);
       await loadStatus();
       await loadLogs();
+      onSynced?.();
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.response?.data?.error || 'Sync failed';
-      setFeedback({ type: 'error', message: msg });
-      if (err.response?.status === 429) {
-        setOnCooldown(true);
-        setRemainingSeconds(err.response.data.remainingSeconds || 30);
-        setShowWarning(true);
+      const wait = cooldownSecondsFromError(err);
+      if (wait !== null) {
+        cooldown.start(wait);
+        loadLogs();
+      } else {
+        setFeedback({ type: 'error', message: getErrorMessage(err, "Couldn't sync. Check your connection and try again.") });
       }
     } finally {
+      inFlight.current = false;
       setSyncing(false);
     }
   };
@@ -144,19 +132,19 @@ export default function SyncControlPanel({ projectId }: Props) {
           )}
         </div>
 
-        {/* Sync button */}
-        <button
-          onClick={handleSyncClick}
-          disabled={syncing}
-          className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all duration-300 ${
-            onCooldown
-              ? 'bg-amber-100 text-amber-700 border border-amber-200 cursor-not-allowed'
-              : 'bg-gradient-to-r from-cyan-500 to-teal-500 hover:shadow-lg hover:scale-[1.02] text-white'
-          } disabled:opacity-60`}
-        >
-          <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
-          {syncing ? 'Syncing…' : onCooldown ? `Wait ${remainingSeconds}s` : 'Sync Now'}
-        </button>
+        {/* Sync button + countdown. Disabled while syncing and during the
+            30s cooldown; the countdown re-enables it at 0. */}
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            onClick={triggerSync}
+            disabled={syncing || cooldown.active}
+            className="flex-1 min-w-[10rem] flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all duration-300 bg-gradient-to-r from-cyan-500 to-teal-500 enabled:hover:shadow-lg enabled:hover:scale-[1.02] text-white disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+            {syncing ? 'Syncing…' : 'Sync Now'}
+          </button>
+          <CooldownNotice seconds={syncing ? 0 : cooldown.remaining} />
+        </div>
 
         {/* Feedback banner */}
         {feedback && (
@@ -169,27 +157,6 @@ export default function SyncControlPanel({ projectId }: Props) {
               ? <CheckCircle2 className="h-4 w-4 flex-shrink-0" />
               : <AlertCircle className="h-4 w-4 flex-shrink-0" />}
             {feedback.message}
-          </div>
-        )}
-
-        {/* Cooldown warning modal */}
-        {showWarning && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-            <div className="bg-white/95 dark:bg-slate-800/95 backdrop-blur-md rounded-2xl shadow-2xl border border-white/40 dark:border-slate-700/40 p-6 max-w-sm w-full">
-              <div className="flex items-center gap-3 mb-3">
-                <AlertCircle className="h-6 w-6 text-amber-500" />
-                <h3 className="font-semibold text-slate-800 dark:text-slate-100">Sync Rate Limit</h3>
-              </div>
-              <p className="text-sm text-slate-600 dark:text-slate-400 mb-4">
-                A sync was triggered recently. Please wait <strong>{remainingSeconds} seconds</strong> before syncing again to avoid overloading the service.
-              </p>
-              <button
-                onClick={() => setShowWarning(false)}
-                className="w-full bg-gradient-to-r from-blue-500 to-cyan-500 hover:shadow-lg hover:scale-[1.02] text-white py-2.5 rounded-xl text-sm font-medium transition-all duration-300"
-              >
-                Got it
-              </button>
-            </div>
           </div>
         )}
 

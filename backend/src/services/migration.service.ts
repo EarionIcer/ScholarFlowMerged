@@ -1642,6 +1642,45 @@ async function runMigrations(): Promise<void> {
         ON synced_sheets(workspace_id, sheet_id)
         WHERE team_id IS NULL;
       `
+    },
+    {
+      // Reference copy: src/migrations/040_report_history_docx_format.sql
+      name: '064_report_history_docx_format',
+      sql: `
+        -- Report export now offers Word (.docx) as well as PDF. The original
+        -- CHECK (047_report_history) only allowed 'pdf' and 'google_doc'.
+        -- Drop whichever CHECK constraint covers the format column (its name
+        -- depends on how the table was first created), then add the new one.
+        DO $$
+        DECLARE c RECORD;
+        BEGIN
+          FOR c IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'report_history'::regclass
+              AND contype = 'c'
+              AND pg_get_constraintdef(oid) ILIKE '%format%'
+          LOOP
+            EXECUTE format('ALTER TABLE report_history DROP CONSTRAINT %I', c.conname);
+          END LOOP;
+        END $$;
+        ALTER TABLE report_history
+          ADD CONSTRAINT report_history_format_check
+          CHECK (format IN ('pdf', 'docx', 'google_doc'));
+      `
+    },
+    {
+      name: '065_sync_logs_workspace_cooldown',
+      sql: `
+        -- The shared manual-sync cooldown (services/syncCooldown.service.ts)
+        -- also applies to POST /api/workspaces/:id/sync, keyed on workspace_id
+        -- with event_type = 'manual_sync'. Both columns come from 016, but make
+        -- sure they exist on databases whose sync_logs was created another way.
+        ALTER TABLE sync_logs ADD COLUMN IF NOT EXISTS workspace_id UUID REFERENCES workspaces(id) ON DELETE CASCADE;
+        ALTER TABLE sync_logs ADD COLUMN IF NOT EXISTS event_type VARCHAR(100);
+        ALTER TABLE sync_logs ALTER COLUMN event_type DROP NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_sync_logs_workspace_created ON sync_logs(workspace_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sync_logs_project_created ON sync_logs(project_id, created_at DESC);
+      `
     }
   ];
 

@@ -3,8 +3,14 @@ import { AuthRequest, authenticateToken } from '../middleware/auth.middleware';
 import { query } from '../config/database';
 import crypto from 'crypto';
 import logger from '../config/logger';
+import notificationService from '../services/notification.service';
 
 const router = Router();
+
+// "New Task Assigned" alerts sent when someone joins a project with a join code
+const MAX_JOIN_NOTIFICATIONS = 5;
+// Finished (and archived) tasks are still assigned, but not announced
+const NOTIFY_SKIP_STATUSES = ['done', 'completed', 'archived'];
 
 /** Generate a random alphanumeric code */
 function generateCode(): string {
@@ -192,11 +198,17 @@ router.post('/redeem', authenticateToken, async (req: AuthRequest, res: Response
       );
       logger.info(`User ${userId} auto-added to project ${jc.project_id} as ${projectRole} via join code`);
 
-      // Assign to every task (regular and sheet) in the project
-      await query(
+      // Assign to every task (regular and sheet) in the project.
+      // RETURNING gives only the assignments that are new: ON CONFLICT DO
+      // NOTHING returns no row for a task the user already had.
+      const newAppAssignments = await query(
         `INSERT INTO task_assignees (task_id, user_id, assigned_by)
          SELECT id, $2, $3 FROM tasks WHERE project_id = $1
-         ON CONFLICT (task_id, user_id) DO NOTHING`,
+         ON CONFLICT (task_id, user_id) DO NOTHING
+         RETURNING task_id,
+                   (SELECT title    FROM tasks t WHERE t.id = task_assignees.task_id) AS title,
+                   (SELECT status   FROM tasks t WHERE t.id = task_assignees.task_id) AS status,
+                   (SELECT due_date FROM tasks t WHERE t.id = task_assignees.task_id) AS due_date`,
         [jc.project_id, userId, userId]
       );
       await query(
@@ -206,6 +218,37 @@ router.post('/redeem', authenticateToken, async (req: AuthRequest, res: Response
         [jc.project_id, userId, userId]
       );
       logger.info(`User ${userId} auto-assigned to all tasks in project ${jc.project_id} via join code`);
+
+      // Tell the new member about the work they just received, so the bell
+      // shows "New Task Assigned" as soon as they join. App tasks only (not
+      // sheet tasks), skipping finished ones, at most 5 (earliest due date
+      // first) so a big project doesn't flood the bell. notifyTaskAssignment
+      // saves each notification and pushes it live over SSE.
+      // Never let a notification problem fail the join itself.
+      try {
+        const toNotify = newAppAssignments.rows
+          .filter((t: any) => !NOTIFY_SKIP_STATUSES.includes(String(t.status || '').toLowerCase()))
+          .sort((a: any, b: any) => {
+            const ad = a.due_date ? new Date(a.due_date).getTime() : Infinity;
+            const bd = b.due_date ? new Date(b.due_date).getTime() : Infinity;
+            return ad - bd;
+          })
+          .slice(0, MAX_JOIN_NOTIFICATIONS);
+
+        if (toNotify.length > 0) {
+          const creator = jc.created_by
+            ? await query(`SELECT name FROM users WHERE id = $1`, [jc.created_by])
+            : null;
+          const assignerName: string = creator?.rows[0]?.name || jc.project_name || 'Your team';
+
+          for (const task of toNotify) {
+            await notificationService.notifyTaskAssignment(task.task_id, task.title || 'Untitled task', userId!, assignerName);
+          }
+          logger.info(`Sent ${toNotify.length} task-assignment notification(s) to user ${userId} after joining project ${jc.project_id}`);
+        }
+      } catch (notifyError) {
+        logger.error(`Join succeeded but task-assignment notifications failed for user ${userId}:`, notifyError);
+      }
     }
 
     // Increment use count; deactivate if max reached

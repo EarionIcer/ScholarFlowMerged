@@ -1,6 +1,8 @@
 'use client';
 
-import { API_URL } from '@/lib/api/client';
+import apiClient, { getErrorMessage } from '@/lib/api/client';
+import { useCooldown, cooldownSecondsFromError } from '@/hooks/useCooldown';
+import CooldownNotice from '@/components/sync/CooldownNotice';
 import { useState, useEffect } from 'react';
 import {
   FileSpreadsheet,
@@ -50,6 +52,8 @@ export default function SyncedTasksPage() {
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const syncCooldown = useCooldown();
+  const [error, setError] = useState('');
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -70,21 +74,13 @@ export default function SyncedTasksPage() {
 
   const fetchWorkspaces = async () => {
     try {
-      const token = localStorage.getItem('token');
       const storedUser = localStorage.getItem('user');
       if (!storedUser) return;
 
-      const res = await fetch(`${API_URL}/api/organizations`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const orgsData = await res.json();
-
+      const { data: orgsData } = await apiClient.get('/organizations');
       if (orgsData.organizations?.length > 0) {
         const orgId = orgsData.organizations[0].id;
-        const wsRes = await fetch(`${API_URL}/api/workspaces?organizationId=${orgId}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        const wsData = await wsRes.json();
+        const { data: wsData } = await apiClient.get('/workspaces', { params: { organizationId: orgId } });
         setWorkspaces(wsData.workspaces || []);
         if (wsData.workspaces?.length > 0) {
           setSelectedWorkspaceId(wsData.workspaces[0].id);
@@ -92,6 +88,7 @@ export default function SyncedTasksPage() {
       }
     } catch (err) {
       console.error('Error fetching workspaces:', err);
+      setError(getErrorMessage(err, "Couldn't load workspaces. Please refresh and try again."));
     } finally {
       setLoading(false);
     }
@@ -99,29 +96,30 @@ export default function SyncedTasksPage() {
 
   const fetchTasks = async () => {
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch(`${API_URL}/api/workspaces/${selectedWorkspaceId}/tasks`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
+      const { data } = await apiClient.get(`/workspaces/${selectedWorkspaceId}/tasks`);
       setTasks(data.tasks || []);
     } catch (err) {
       console.error('Error fetching tasks:', err);
+      setError(getErrorMessage(err, "Couldn't load tasks. Please try again."));
     }
   };
 
   const syncWorkspace = async () => {
-    if (!selectedWorkspaceId) return;
+    if (!selectedWorkspaceId || syncing || syncCooldown.active) return;
     setSyncing(true);
+    setError('');
     try {
-      const token = localStorage.getItem('token');
-      await fetch(`${API_URL}/api/workspaces/${selectedWorkspaceId}/sync`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      const { data } = await apiClient.post(`/workspaces/${selectedWorkspaceId}/sync`);
       await fetchTasks();
+      syncCooldown.start(data?.cooldownSeconds ?? 0);
     } catch (err) {
-      console.error('Sync error:', err);
+      const wait = cooldownSecondsFromError(err);
+      if (wait !== null) {
+        syncCooldown.start(wait);
+      } else {
+        console.error('Sync error:', err);
+        setError(getErrorMessage(err, "Couldn't sync. Check your connection and try again."));
+      }
     } finally {
       setSyncing(false);
     }
@@ -173,9 +171,10 @@ export default function SyncedTasksPage() {
               ))}
             </select>
 
+            <CooldownNotice seconds={syncCooldown.remaining} />
             <button
               onClick={syncWorkspace}
-              disabled={syncing}
+              disabled={syncing || syncCooldown.active}
               className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 transition"
             >
               <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
@@ -183,6 +182,13 @@ export default function SyncedTasksPage() {
             </button>
           </div>
         </div>
+
+        {error && (
+          <div role="alert" className="mb-4 rounded-lg border border-red-400 bg-red-50 px-4 py-2 text-sm text-red-700 flex items-center gap-2">
+            <span className="flex-1">{error}</span>
+            <button onClick={() => setError('')} className="font-bold" aria-label="Dismiss">×</button>
+          </div>
+        )}
 
         {/* Filters */}
         <div className="flex items-center gap-4 mb-6">

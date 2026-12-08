@@ -29,9 +29,10 @@ interface TeamCardGridProps {
     onShowTemplate?: () => void
     onSyncAll?: () => void
     isResyncing?: boolean
+    syncCooldownSeconds?: number
 }
 
-export default function TeamCardGrid({ teams, userRole, onTeamClick, onCreateTeam, onShowTemplate, onSyncAll, isResyncing }: TeamCardGridProps) {
+export default function TeamCardGrid({ teams, userRole, onTeamClick, onCreateTeam, onShowTemplate, onSyncAll, isResyncing, syncCooldownSeconds = 0 }: TeamCardGridProps) {
     const [searchQuery, setSearchQuery] = useState("")
     const [filterStatus, setFilterStatus] = useState<string>("all")
 
@@ -93,11 +94,11 @@ export default function TeamCardGrid({ teams, userRole, onTeamClick, onCreateTea
                         {onSyncAll && (
                             <button
                                 onClick={onSyncAll}
-                                disabled={isResyncing}
+                                disabled={isResyncing || syncCooldownSeconds > 0}
                                 className="group/btn flex items-center gap-3 px-6 py-3.5 bg-blue-50 dark:bg-slate-900/40 border-2 border-blue-200 dark:border-blue-500/20 rounded-2xl text-blue-600 dark:text-blue-400 font-extrabold text-[10px] uppercase tracking-[0.2em] hover:bg-blue-100 dark:hover:bg-blue-500/10 hover:border-blue-300 dark:hover:border-blue-500/40 transition-all duration-300 shadow-md dark:shadow-xl disabled:opacity-30"
                             >
                                 <RotateCcw className={`w-4 h-4 group-hover/btn:rotate-180 transition-transform duration-700 text-blue-500 ${isResyncing ? 'animate-spin' : ''}`} />
-                                {isResyncing ? 'Syncing...' : 'Re-sync'}
+                                {isResyncing ? 'Syncing...' : syncCooldownSeconds > 0 ? `Wait ${syncCooldownSeconds}s` : 'Re-sync'}
                             </button>
                         )}
                         <button
