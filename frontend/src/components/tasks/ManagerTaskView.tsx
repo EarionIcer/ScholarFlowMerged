@@ -1,6 +1,7 @@
 "use client"
 
 import { API_URL } from '@/lib/api/client'
+import { getAuthToken, useLiveRefetch } from '@/hooks/useEventStream'
 import { getTodayLocalDateString } from '@/lib/utils/date'
 import { useState, useEffect } from "react"
 import { useRouter } from "next/navigation"
@@ -81,6 +82,15 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
   const [projects, setProjects] = useState<{id: string; name: string}[]>([])
   const [editingTask, setEditingTask] = useState<Task | null>(null)
   const [isEditModalOpen, setIsEditModalOpen] = useState(false)
+  // True while a create/update request is in flight: disables the button and
+  // shows "Saving…" so a slow first request is not mistaken for an
+  // unresponsive button (MVP validation: "save did not respond on first click").
+  const [isSaving, setIsSaving] = useState(false)
+  const withSaving = async (fn: () => Promise<void>) => {
+    if (isSaving) return
+    setIsSaving(true)
+    try { await fn() } finally { setIsSaving(false) }
+  }
   const [members, setMembers] = useState<Member[]>([])
   const [isGoogleSyncModalOpen, setIsGoogleSyncModalOpen] = useState(false)
   const [dependencyTask, setDependencyTask] = useState<Task | null>(null)
@@ -109,13 +119,18 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
     fetchProjects()
   }, [organization.id, selectedTeam, selectedProjectId, showCompleted])
 
+  // Live updates: re-fetch when any task in this organization is created,
+  // edited or deleted, so changes from other users (and other tabs) appear
+  // without a manual refresh.
+  useLiveRefetch(`tasks/${organization.id}`, ['task_created', 'task_updated', 'task_deleted'], () => { fetchTasks(); fetchCompletedCount() })
+
   useEffect(() => {
     if (isArchiveExpanded) fetchArchivedTasks(0, false)
   }, [isArchiveExpanded, organization.id, selectedTeam, selectedProjectId])
 
   const fetchProjects = async () => {
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const response = await fetch(`${API_URL}/api/projects?organization_id=${organization.id}`, {
         headers: { 'Authorization': `Bearer ${token}` }
       })
@@ -130,7 +145,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
 
   const fetchTasks = async () => {
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const params = new URLSearchParams()
       if (selectedTeam) params.set('team_id', selectedTeam)
       if (selectedProjectId) params.set('project_id', selectedProjectId)
@@ -161,7 +176,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
 
   const fetchCompletedCount = async () => {
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const params = new URLSearchParams()
       if (selectedTeam) params.set('team_id', selectedTeam)
       if (selectedProjectId) params.set('project_id', selectedProjectId)
@@ -183,7 +198,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
   const fetchArchivedTasks = async (offset: number, append: boolean) => {
     setIsArchiveLoading(true)
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const params = new URLSearchParams()
       if (selectedTeam) params.set('team_id', selectedTeam)
       if (selectedProjectId) params.set('project_id', selectedProjectId)
@@ -225,7 +240,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
 
   const fetchMembers = async () => {
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const response = await fetch(`${API_URL}/api/organizations/${organization.id}/members`, {
         headers: { 'Authorization': `Bearer ${token}` }
       })
@@ -277,7 +292,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
     }
 
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const response = await fetch(`${API_URL}/api/organizations/${organization.id}/tasks`, {
         method: 'POST',
         headers: {
@@ -330,7 +345,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
     setTasks(updatedTasks)
 
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const response = await fetch(`${API_URL}/api/tasks/${taskId}/status`, {
         method: 'PATCH',
         headers: {
@@ -374,7 +389,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
     if (!confirm('Are you sure you want to delete this task?')) return
 
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       const response = await fetch(`${API_URL}/api/tasks/${taskId}`, {
         method: 'DELETE',
         headers: {
@@ -397,8 +412,8 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
 
   const handleArchiveTask = async (taskId: string) => {
     try {
-      const token = localStorage.getItem('token')
-      await fetch(`${API_URL}/api/tasks/${taskId}/status`, {
+      const token = getAuthToken()
+      const response = await fetch(`${API_URL}/api/tasks/${taskId}/status`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -406,8 +421,13 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
         },
         body: JSON.stringify({ status: 'archived' })
       })
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}))
+        alert(`Failed to archive task: ${err.error || response.status}`)
+        return
+      }
 
-      fetchTasks()
+      await fetchTasks()
     } catch (error) {
       console.error('Error archiving task:', error)
     }
@@ -425,7 +445,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
     }
 
     try {
-      const token = localStorage.getItem('token')
+      const token = getAuthToken()
       // Derive assignee fields from the current MultiAssigneeSelect state
       const currentAssigneeIds = (editingTask.assignees || []).map((a: any) => a.user_id).filter(Boolean)
       const primaryAssignee = currentAssigneeIds[0] || null
@@ -987,11 +1007,11 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
               )}
 
               <button
-                onClick={handleCreateTask}
-                disabled={!newTask.title.trim() || !newTask.project_id}
+                onClick={() => withSaving(handleCreateTask)}
+                disabled={isSaving || !newTask.title.trim() || !newTask.project_id}
                 className="w-full py-3 bg-gradient-to-r from-indigo-500 to-violet-500 text-white rounded-xl font-medium disabled:opacity-50 hover:from-blue-600 hover:to-cyan-600 transition-all"
               >
-                Create Task
+                {isSaving ? 'Creating…' : 'Create Task'}
               </button>
             </div>
           </div>
@@ -1129,11 +1149,11 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
                     Cancel
                   </button>
                   <button
-                    onClick={handleUpdateTask}
-                    disabled={!editingTask.title.trim()}
+                    onClick={() => withSaving(handleUpdateTask)}
+                    disabled={isSaving || !editingTask.title.trim()}
                     className="flex-1 py-3 bg-gradient-to-r from-indigo-500 to-violet-500 text-white rounded-xl font-medium disabled:opacity-50 hover:from-blue-600 hover:to-cyan-600"
                   >
-                    Save Changes
+                    {isSaving ? 'Saving…' : 'Save Changes'}
                   </button>
                 </div>
               </div>
@@ -1166,6 +1186,7 @@ export default function ManagerTaskView({ user, organization, initialProjectId =
           taskTitle={dependencyTask.title}
           projectId={dependencyTask.project_id}
           onClose={() => setDependencyTask(null)}
+          onChanged={fetchTasks}
         />
       )}
 

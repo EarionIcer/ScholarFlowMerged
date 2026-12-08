@@ -3,6 +3,7 @@ import { authenticateToken, AuthRequest } from '../middleware/auth.middleware';
 import { workspaceSyncService } from '../services/workspace.service';
 import { query } from '../config/database';
 import logger from '../config/logger';
+import { SYNC_COOLDOWN_SECONDS, claimSyncSlot, finishSyncSlot, cooldownResponse } from '../services/syncCooldown.service';
 import { google } from 'googleapis';
 
 const router = express.Router();
@@ -192,14 +193,27 @@ router.post('/:id/connect-sheet', authenticateToken, async (req: AuthRequest, re
  * Manually trigger a full workspace sync
  */
 router.post('/:id/sync', authenticateToken, async (req: AuthRequest, res: Response) => {
+  let logId: string | null = null;
   try {
     const { id } = req.params;
 
-    await workspaceSyncService.syncWorkspace(id);
+    // Same 30s cooldown as /api/sync/trigger, claimed atomically before any
+    // work so a double click can't run the sync twice.
+    const claim = await claimSyncSlot({ kind: 'workspace', id }, req.user!.id);
+    if (claim.blocked) {
+      return res.status(429).json(cooldownResponse(claim.remainingSeconds));
+    }
+    logId = claim.logId;
 
-    res.json({ success: true, message: 'Workspace synced successfully' });
+    await workspaceSyncService.syncWorkspace(id);
+    await finishSyncSlot(logId, 'success', 0, null);
+
+    res.json({ success: true, message: 'Workspace synced successfully', cooldownSeconds: SYNC_COOLDOWN_SECONDS });
   } catch (error: any) {
     logger.error('Error syncing workspace:', error);
+    if (logId) {
+      await finishSyncSlot(logId, 'failed', 0, error?.message || 'Sync failed').catch(() => {});
+    }
     res.status(500).json({ error: 'Failed to sync workspace' });
   }
 });

@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useEffect, useState, useMemo } from 'react';
-import { apiClient } from '@/lib/api/client';
+import { apiClient, getErrorMessage } from '@/lib/api/client';
+import { useLiveRefetch } from '@/hooks/useEventStream';
 import { ChevronDown, ChevronRight, Filter, ZoomIn, ZoomOut, Calendar } from 'lucide-react';
 import { format, addDays, differenceInDays, startOfWeek, parseISO, isValid } from 'date-fns';
 
@@ -28,6 +29,8 @@ interface Member { id: string; name: string; }
 
 interface Props {
   projectId: string;
+  /** When given, the chart re-loads live as tasks/dependencies change in this organisation. */
+  organizationId?: string;
 }
 
 const STATUS_COLORS: Record<string, string> = {
@@ -48,7 +51,7 @@ const PRIORITY_BORDER: Record<string, string> = {
 const DAY_WIDTH = { day: 64, week: 48, month: 16 };
 type ZoomLevel = 'day' | 'week' | 'month';
 
-export default function GanttChart({ projectId }: Props) {
+export default function GanttChart({ projectId, organizationId }: Props) {
   const [tasks, setTasks] = useState<GanttTask[]>([]);
   const [dependencies, setDependencies] = useState<Dependency[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
@@ -58,6 +61,15 @@ export default function GanttChart({ projectId }: Props) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [filterPriority, setFilterPriority] = useState('');
   const [filterAssignee, setFilterAssignee] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+
+  // Live updates: a task edit, new dependency or resolved conflict anywhere in
+  // the organisation triggers a quiet reload of the chart.
+  useLiveRefetch(
+    organizationId ? `tasks/${organizationId}` : null,
+    ['task_created', 'task_updated', 'task_deleted'],
+    () => setReloadKey(k => k + 1)
+  );
 
   useEffect(() => {
     if (!projectId) return;
@@ -66,7 +78,8 @@ export default function GanttChart({ projectId }: Props) {
     if (filterPriority) params.set('priority', filterPriority);
     if (filterAssignee) params.set('assignee', filterAssignee);
 
-    setLoading(true);
+    // Only show the spinner on the first load / filter change, not on live reloads
+    if (reloadKey === 0) setLoading(true);
     setError(null);
     apiClient.get(`/projects/${projectId}/gantt?${params}`)
       .then(r => {
@@ -76,11 +89,10 @@ export default function GanttChart({ projectId }: Props) {
       })
       .catch(err => {
         console.error('Gantt fetch error:', err);
-        const msg = err?.response?.data?.error || 'Failed to load Gantt data';
-        setError(msg);
+        setError(getErrorMessage(err, "Couldn't load the Gantt chart. Check your connection and try again."));
       })
       .finally(() => setLoading(false));
-  }, [projectId, filterPriority, filterAssignee]);
+  }, [projectId, filterPriority, filterAssignee, reloadKey]);
 
   const { chartStart, chartEnd, dayCount } = useMemo(() => {
     const datesWithTasks = tasks.flatMap(t => [

@@ -1,6 +1,9 @@
 "use client"
 
-import apiClient, { API_URL } from '@/lib/api/client'
+import apiClient, { getErrorMessage } from '@/lib/api/client'
+import { useEventStream } from '@/hooks/useEventStream'
+import { useCooldown, cooldownSecondsFromError } from '@/hooks/useCooldown'
+import CooldownNotice from '@/components/sync/CooldownNotice'
 import { getTodayLocalDateString } from '@/lib/utils/date'
 import { useState, useEffect, Suspense, useMemo, useCallback } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
@@ -118,6 +121,8 @@ function BoardsContent() {
     const [selectedTask, setSelectedTask] = useState<Task | null>(null)
     const [taskComments, setTaskComments] = useState<TaskComment[]>([])
     const [newComment, setNewComment] = useState('')
+    const [commentError, setCommentError] = useState<string | null>(null)
+    const [isPostingComment, setIsPostingComment] = useState(false)
     const [isEditingTask, setIsEditingTask] = useState(false)
     const [editedTask, setEditedTask] = useState<Partial<Task>>({})
     const [newTask, setNewTask] = useState({
@@ -144,6 +149,8 @@ function BoardsContent() {
     const [showSheetTemplate, setShowSheetTemplate] = useState(false)
     const [newTeam, setNewTeam] = useState({ team_number: 1, name: '', description: '', adviser_name: '' })
     const [isResyncing, setIsResyncing] = useState(false)
+    const [resyncError, setResyncError] = useState<string | null>(null)
+    const resyncCooldown = useCooldown()
 
     const searchParams = useSearchParams()
 
@@ -250,55 +257,29 @@ function BoardsContent() {
         }
     }, [selectedTeam])
 
-    // SSE: live task updates for the selected org
-    useEffect(() => {
-        if (!selectedOrg) return
-        const token = localStorage.getItem('auth_token') || localStorage.getItem('token')
-        if (!token) return
+    // SSE: live task updates for the selected org (reconnects after drops)
+    useEventStream(selectedOrg ? `tasks/${selectedOrg.id}` : null, {
+        task_created: (task: any) => {
+            setTasks((prev) => prev.some((t) => t.id === task.id) ? prev : [task, ...prev])
+        },
+        task_updated: (task: any) => {
+            setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, ...task } : t))
+            setSelectedTask((prev) => prev?.id === task.id ? { ...prev, ...task } : prev)
+        },
+        task_deleted: (task: any) => {
+            setTasks((prev) => prev.filter((t) => t.id !== task.id))
+        },
+    }, () => { if (selectedOrg) fetchTasks(selectedOrg.id) })
 
-        const es = new EventSource(`${API_URL}/api/sse/tasks/${selectedOrg.id}?token=${token}`)
-        es.addEventListener('task_created', (e) => {
-            try {
-                const task = JSON.parse((e as MessageEvent).data)
-                setTasks((prev) => [task, ...prev])
-            } catch (_) {}
-        })
-        es.addEventListener('task_updated', (e) => {
-            try {
-                const task = JSON.parse((e as MessageEvent).data)
-                setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, ...task } : t))
-                setSelectedTask((prev) => prev?.id === task.id ? { ...prev, ...task } : prev)
-            } catch (_) {}
-        })
-        es.addEventListener('task_deleted', (e) => {
-            try {
-                const task = JSON.parse((e as MessageEvent).data)
-                setTasks((prev) => prev.filter((t) => t.id !== task.id))
-            } catch (_) {}
-        })
-        es.onerror = () => es.close()
-        return () => es.close()
-    }, [selectedOrg?.id])
-
-    // SSE: live comments for the selected task
-    useEffect(() => {
-        if (!selectedTask) return
-        const token = localStorage.getItem('auth_token') || localStorage.getItem('token')
-        if (!token) return
-
-        const es = new EventSource(`${API_URL}/api/sse/comments/${selectedTask.id}?token=${token}`)
-        es.addEventListener('comment', (e) => {
-            try {
-                const comment = JSON.parse((e as MessageEvent).data)
-                setTaskComments((prev) => {
-                    if (prev.some((c) => c.id === comment.id)) return prev
-                    return [...prev, comment]
-                })
-            } catch (_) {}
-        })
-        es.onerror = () => es.close()
-        return () => es.close()
-    }, [selectedTask?.id])
+    // SSE: live comments for the selected task. The same comment also comes
+    // back from our own POST, so both paths add it only if its id is new.
+    const addTaskComment = (comment: any) => {
+        if (!comment?.id) return
+        setTaskComments((prev) => prev.some((c) => c.id === comment.id) ? prev : [...prev, comment])
+    }
+    useEventStream(selectedTask ? `comments/${selectedTask.id}` : null, {
+        comment: addTaskComment,
+    })
 
     // No separate API call needed — teamGroups already includes members from the endpoint
 
@@ -528,17 +509,29 @@ function BoardsContent() {
     }
 
     const handleResync = async () => {
-        if (!selectedOrg) return
+        if (!selectedOrg || isResyncing || resyncCooldown.active) return
         setIsResyncing(true)
+        setResyncError(null)
         try {
             // Get workspaces for this org
             const wsRes = await apiClient.get(`/workspaces?organizationId=${selectedOrg.id}`)
             if (wsRes.data) {
                 const workspaces = wsRes.data.workspaces || []
                 // Trigger sync on each workspace
+                // Each workspace has a 30s cooldown after a sync (429 if still
+                // waiting); skip blocked ones and show the longest wait left.
+                let longestWait = 0
                 for (const ws of workspaces) {
-                    await apiClient.post(`/workspaces/${ws.id}/sync`)
+                    try {
+                        const { data } = await apiClient.post(`/workspaces/${ws.id}/sync`)
+                        longestWait = Math.max(longestWait, Number(data?.cooldownSeconds) || 0)
+                    } catch (err) {
+                        const wait = cooldownSecondsFromError(err)
+                        if (wait === null) throw err
+                        longestWait = Math.max(longestWait, wait)
+                    }
                 }
+                if (longestWait > 0) resyncCooldown.start(longestWait)
             }
             // Also resync Academic side: re-import all connected Google Sheets (no emails)
             try {
@@ -550,6 +543,7 @@ function BoardsContent() {
             await fetchData(selectedOrg.id)
         } catch (error) {
             console.error('Error re-syncing:', error)
+            setResyncError(getErrorMessage(error, "Couldn't sync. Check your connection and try again."))
         } finally {
             setIsResyncing(false)
         }
@@ -573,15 +567,19 @@ function BoardsContent() {
     }
 
     const handleAddComment = async () => {
-        if (!newComment.trim() || !selectedTask) return
+        if (!newComment.trim() || !selectedTask || isPostingComment) return
+        setIsPostingComment(true)
+        setCommentError(null)
         try {
             const res = await apiClient.post(`/tasks/${selectedTask.id}/comments`, { comment: newComment })
-            if (res.data) {
-                setTaskComments([...taskComments, res.data.comment])
-                setNewComment('')
-            }
+            setNewComment('')
+            // Show it immediately; skipped if the live stream already added it
+            addTaskComment(res.data?.comment)
         } catch (error) {
             console.error('Error adding comment:', error)
+            setCommentError(getErrorMessage(error, "Couldn't post your comment. Check your connection and try again."))
+        } finally {
+            setIsPostingComment(false)
         }
     }
 
@@ -720,6 +718,12 @@ function BoardsContent() {
                     </div>
                 </div>
 
+                {(resyncCooldown.active || resyncError) && (
+                    <div className="flex flex-wrap items-center justify-end gap-3 mb-3">
+                        {resyncError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{resyncError}</p>}
+                        <CooldownNotice seconds={resyncCooldown.remaining} />
+                    </div>
+                )}
                 {/* Teams View ΓÇö Kanban has moved to /tasks */}
                 <TeamsView
                     teams={teamGroups}
@@ -729,6 +733,7 @@ function BoardsContent() {
                     onShowTemplate={() => setShowSheetTemplate(true)}
                     onSyncAll={handleResync}
                     isResyncing={isResyncing}
+                    syncCooldownSeconds={resyncCooldown.remaining}
                 />
             </div>
 
@@ -1032,6 +1037,9 @@ function BoardsContent() {
                                 </div>
 
                                 {/* Add Comment Input */}
+                                {commentError && (
+                                    <p role="alert" className="mb-2 text-xs text-red-600 dark:text-red-400">{commentError}</p>
+                                )}
                                 <div className="flex gap-2">
                                     <input
                                         type="text"
@@ -1043,7 +1051,7 @@ function BoardsContent() {
                                     />
                                     <button
                                         onClick={handleAddComment}
-                                        disabled={!newComment.trim()}
+                                        disabled={!newComment.trim() || isPostingComment}
                                         className="px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-50 transition-colors"
                                     >
                                         <Send className="w-4 h-4" />

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '@/lib/api/client';
+import { apiClient, getErrorMessage } from '@/lib/api/client';
 import { X, Link2, Trash2, AlertCircle, CheckCircle2 } from 'lucide-react';
 
 interface Task { id: string; title: string; wbs_code: string; status: string; }
@@ -18,6 +18,8 @@ interface Props {
   taskTitle: string;
   projectId: string;
   onClose: () => void;
+  /** Called after a dependency is added or removed so the parent can refresh its task list. */
+  onChanged?: () => void;
 }
 
 const DEPENDENCY_TYPES = [
@@ -27,7 +29,7 @@ const DEPENDENCY_TYPES = [
   { value: 'start_to_finish', label: 'Start → Finish (SF)' },
 ];
 
-export default function DependencyDialog({ taskId, taskTitle, projectId, onClose }: Props) {
+export default function DependencyDialog({ taskId, taskTitle, projectId, onClose, onChanged }: Props) {
   const [blocking, setBlocking] = useState<Dependency[]>([]);
   const [blockedBy, setBlockedBy] = useState<Dependency[]>([]);
   const [allTasks, setAllTasks] = useState<Task[]>([]);
@@ -39,18 +41,23 @@ export default function DependencyDialog({ taskId, taskTitle, projectId, onClose
   const [success, setSuccess] = useState('');
 
   const loadDeps = async () => {
-    const [depsRes, tasksRes] = await Promise.all([
-      apiClient.get(`/tasks/${taskId}/dependencies`),
-      apiClient.get(`/tasks?project_id=${projectId}`)
-    ]);
-    setBlocking(depsRes.data.blocking);
-    setBlockedBy(depsRes.data.blockedBy);
-    // GET /api/tasks returns a flat array; guard against both shapes
-    const taskList: Task[] = Array.isArray(tasksRes.data)
-      ? tasksRes.data
-      : (tasksRes.data.tasks || []);
-    setAllTasks(taskList.filter((t: Task) => t.id !== taskId));
-    setLoading(false);
+    try {
+      const [depsRes, tasksRes] = await Promise.all([
+        apiClient.get(`/tasks/${taskId}/dependencies`),
+        apiClient.get(`/tasks?project_id=${projectId}`)
+      ]);
+      setBlocking(depsRes.data.blocking || []);
+      setBlockedBy(depsRes.data.blockedBy || []);
+      // GET /api/tasks returns a flat array; guard against both shapes
+      const taskList: Task[] = Array.isArray(tasksRes.data)
+        ? tasksRes.data
+        : (tasksRes.data.tasks || []);
+      setAllTasks(taskList.filter((t: Task) => t.id !== taskId));
+    } catch (err: any) {
+      setError(getErrorMessage(err, 'Could not load dependencies. Close and reopen to retry.'));
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => { loadDeps(); }, [taskId]);
@@ -68,8 +75,9 @@ export default function DependencyDialog({ taskId, taskTitle, projectId, onClose
       setSuccess('Dependency added');
       setSelectedTask('');
       await loadDeps();
+      onChanged?.();
     } catch (err: any) {
-      setError(err.response?.data?.error || 'Failed to add dependency');
+      setError(getErrorMessage(err, "Couldn't add the dependency. Check your connection and try again."));
     } finally {
       setSaving(false);
     }
@@ -79,8 +87,9 @@ export default function DependencyDialog({ taskId, taskTitle, projectId, onClose
     try {
       await apiClient.delete(`/dependencies/${depId}`);
       await loadDeps();
+      onChanged?.();
     } catch {
-      setError('Failed to remove dependency');
+      setError("Couldn't remove the dependency. Check your connection and try again.");
     }
   };
 

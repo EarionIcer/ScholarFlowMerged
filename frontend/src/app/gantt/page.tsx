@@ -105,7 +105,7 @@ export default function GanttPage() {
             </a>
           </div>
         ) : selectedProject ? (
-          <GanttChart projectId={selectedProject} />
+          <GanttChart projectId={selectedProject} organizationId={selectedOrg?.id} />
         ) : null}
       </div>
     </AppLayout>

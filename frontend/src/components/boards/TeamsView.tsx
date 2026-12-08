@@ -7,6 +7,8 @@ interface TeamsViewProps {
     teams: any[]
     userRole: string
     isResyncing: boolean
+    /** Seconds left in the manual-sync cooldown (0 when sync is available). */
+    syncCooldownSeconds?: number
     onTeamClick: (team: any) => void
     onCreateTeam: () => void
     onShowTemplate: () => void
@@ -17,6 +19,7 @@ const TeamsView = memo(({
     teams,
     userRole,
     isResyncing,
+    syncCooldownSeconds = 0,
     onTeamClick,
     onCreateTeam,
     onShowTemplate,
@@ -31,6 +34,7 @@ const TeamsView = memo(({
             onShowTemplate={onShowTemplate}
             onSyncAll={onSyncAll}
             isResyncing={isResyncing}
+            syncCooldownSeconds={syncCooldownSeconds}
         />
     )
 })

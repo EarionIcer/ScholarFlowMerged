@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import { AuthRequest, authenticateToken } from '../middleware/auth.middleware';
 import { query } from '../config/database';
 import logger from '../config/logger';
+import { broadcastTaskChanged } from '../services/taskBroadcast.service';
 
 const router = Router();
 
@@ -105,6 +106,9 @@ router.post('/tasks/:taskId/dependencies', authenticateToken, async (req: AuthRe
       return res.status(409).json({ error: 'This dependency already exists' });
     }
 
+    // Let other open boards / Gantt views refresh both tasks in the link
+    await Promise.all([broadcastTaskChanged(taskId), broadcastTaskChanged(depends_on_task_id)]);
+
     res.status(201).json({ dependency: result.rows[0] });
   } catch (error) {
     logger.error('Error creating dependency:', error);
@@ -125,6 +129,9 @@ router.delete('/dependencies/:dependencyId', authenticateToken, async (req: Auth
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Dependency not found' });
     }
+
+    const removed = result.rows[0];
+    await Promise.all([broadcastTaskChanged(removed.task_id), broadcastTaskChanged(removed.depends_on_task_id)]);
 
     res.json({ success: true });
   } catch (error) {

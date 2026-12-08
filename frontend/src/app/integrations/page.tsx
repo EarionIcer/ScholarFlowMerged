@@ -20,6 +20,9 @@ export default function IntegrationsPage() {
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [selectedOrg, setSelectedOrg] = useState<Organization | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
+  // Bumped after each successful sync so the sheets and conflicts panels
+  // reload and show the new data without a page refresh.
+  const [syncVersion, setSyncVersion] = useState(0);
   const [selectedProject, setSelectedProject] = useState('');
   const [orgId, setOrgId] = useState('');
   const [tab, setTab] = useState<'ms365' | 'classroom' | 'sync'>('sync');
@@ -135,10 +138,10 @@ export default function IntegrationsPage() {
               selectedProject ? (
                 <>
                   <div className="lg:col-span-2">
-                    <ConnectedSheetsPanel projectId={selectedProject} organizationId={orgId} />
+                    <ConnectedSheetsPanel key={`sheets-${syncVersion}`} projectId={selectedProject} organizationId={orgId} />
                   </div>
-                  <SyncControlPanel projectId={selectedProject} />
-                  <ConflictResolutionDialog projectId={selectedProject} />
+                  <SyncControlPanel projectId={selectedProject} onSynced={() => setSyncVersion(v => v + 1)} />
+                  <ConflictResolutionDialog key={`conflicts-${syncVersion}`} projectId={selectedProject} />
                   <div className="lg:col-span-2">
                     <ColumnMappingPanel projectId={selectedProject} sheetColumns={[]} />
                   </div>

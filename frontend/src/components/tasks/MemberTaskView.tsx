@@ -1,6 +1,7 @@
 "use client"
 
 import { API_URL } from '@/lib/api/client'
+import { useLiveRefetch } from '@/hooks/useEventStream'
 import { useState, useEffect } from "react"
 import { CheckSquare, Search, LayoutGrid, Table, AlertCircle, Clock, CheckCircle2 } from "lucide-react"
 import ProfessionalTaskCard from "./ProfessionalTaskCard"
@@ -39,6 +40,11 @@ export default function MemberTaskView({ user, organization, initialProjectId = 
   useEffect(() => {
     fetchMyTasks()
   }, [organization.id])
+
+  // Live updates: re-fetch when any task in this organization is created,
+  // edited or deleted, so changes from other users (and other tabs) appear
+  // without a manual refresh.
+  useLiveRefetch(`tasks/${organization.id}`, ['task_created', 'task_updated', 'task_deleted'], () => { fetchMyTasks() })
 
   const fetchMyTasks = async () => {
     try {

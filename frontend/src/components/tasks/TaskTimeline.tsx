@@ -2,6 +2,7 @@
 
 import { API_URL } from '@/lib/api/client'
 import { useState, useEffect } from 'react'
+import { useEventStream, getAuthToken } from '@/hooks/useEventStream'
 import { MessageSquare, Send, User, ChevronDown, ChevronUp, Circle, GitCommit, Clock, UserPlus, CheckCircle2, AlertCircle, Trash2 } from 'lucide-react'
 
 interface Comment {
@@ -49,15 +50,29 @@ export default function TaskTimeline({ taskId, currentUserId, onClose }: TaskTim
     const [newComment, setNewComment] = useState('')
     const [isSubmitting, setIsSubmitting] = useState(false)
     const [showAllComments, setShowAllComments] = useState(false)
+    const [commentError, setCommentError] = useState<string | null>(null)
     const MAX_VISIBLE_COMMENTS = 3
 
     useEffect(() => {
         fetchTaskActivity()
     }, [taskId])
 
+    // Adds a comment to the list unless it is already there (the same comment
+    // can arrive both from our own POST response and from the live stream).
+    const addComment = (comment: Comment) => {
+        if (!comment?.id) return
+        setComments(prev => prev.some(c => c.id === comment.id) ? prev : [...prev, comment])
+    }
+
+    // Live comments: other users' comments appear without a page reload
+    // (MVP validation: "had to reload to see the latest comments").
+    useEventStream(taskId ? `comments/${taskId}` : null, {
+        comment: (comment: Comment) => addComment(comment),
+    }, () => fetchTaskActivity())
+
     const fetchTaskActivity = async () => {
         try {
-            const token = localStorage.getItem('token')
+            const token = getAuthToken()
             const response = await fetch(
                 `${API_URL}/api/tasks/${taskId}/activity`,
                 { headers: { 'Authorization': `Bearer ${token}` } }
@@ -82,7 +97,7 @@ export default function TaskTimeline({ taskId, currentUserId, onClose }: TaskTim
 
         setIsSubmitting(true)
         try {
-            const token = localStorage.getItem('token')
+            const token = getAuthToken()
             const response = await fetch(
                 `${API_URL}/api/tasks/${taskId}/comments`,
                 {
@@ -96,11 +111,19 @@ export default function TaskTimeline({ taskId, currentUserId, onClose }: TaskTim
             )
 
             if (response.ok) {
+                const data = await response.json().catch(() => null)
                 setNewComment('')
+                setCommentError(null)
+                // Show the new comment immediately, then refresh the activity feed
+                if (data?.comment) addComment(data.comment)
                 fetchTaskActivity()
+            } else {
+                const err = await response.json().catch(() => ({}))
+                setCommentError(err.error || `Could not post comment (${response.status}). Please try again.`)
             }
         } catch (error) {
             console.error('Error adding comment:', error)
+            setCommentError('Network error — your comment was not posted. Please try again.')
         } finally {
             setIsSubmitting(false)
         }
@@ -108,14 +131,19 @@ export default function TaskTimeline({ taskId, currentUserId, onClose }: TaskTim
 
     const handleDeleteComment = async (commentId: string) => {
         try {
-            const token = localStorage.getItem('token')
-            await fetch(
+            const token = getAuthToken()
+            const response = await fetch(
                 `${API_URL}/api/comments/${commentId}`,
                 {
                     method: 'DELETE',
                     headers: { 'Authorization': `Bearer ${token}` }
                 }
             )
+            if (response.ok) {
+                setComments(prev => prev.filter(c => c.id !== commentId))
+            } else {
+                setCommentError('Could not delete comment. Please try again.')
+            }
             fetchTaskActivity()
         } catch (error) {
             console.error('Error deleting comment:', error)
@@ -317,6 +345,11 @@ export default function TaskTimeline({ taskId, currentUserId, onClose }: TaskTim
 
             {/* Add Comment Form */}
             <form onSubmit={handleSubmitComment} className="px-5 py-4 border-t border-gray-200 dark:border-slate-800 bg-gray-50 dark:bg-slate-800">
+                {commentError && (
+                    <p role="alert" className="mb-2 text-xs text-red-600 dark:text-red-400 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5" /> {commentError}
+                    </p>
+                )}
                 <div className="flex gap-3">
                     <div className="w-8 h-8 rounded-full bg-gradient-to-br from-blue-500 to-cyan-500 flex items-center justify-center flex-shrink-0">
                         <User className="w-4 h-4 text-white" />
