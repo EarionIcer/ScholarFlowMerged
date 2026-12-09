@@ -196,11 +196,15 @@ export default function NotificationBell() {
                                     key={notification.id}
                                     className={`flex items-start gap-3 px-4 py-3 hover:bg-gray-50 border-b border-gray-100 cursor-pointer ${!notification.is_read ? 'bg-blue-50/50' : ''
                                         }`}
-                                    onClick={async () => {
-                                        if (!notification.is_read) await markAsRead(notification.id)
+                                    onClick={() => {
+                                        // Marks read instantly (optimistic); no need to wait for the server
+                                        if (!notification.is_read) void markAsRead(notification.id)
                                         if (notification.task_id) {
                                             closePanel()
-                                            router.push(`/tasks/${notification.task_id}`)
+                                            // The Tasks page shows the task in the user's own role view.
+                                            // (The standalone /tasks/:id page is not part of the app's
+                                            // navigation and has no app layout.)
+                                            router.push('/tasks')
                                         }
                                     }}
                                 >

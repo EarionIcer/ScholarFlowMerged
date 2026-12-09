@@ -1681,6 +1681,13 @@ async function runMigrations(): Promise<void> {
         CREATE INDEX IF NOT EXISTS idx_sync_logs_workspace_created ON sync_logs(workspace_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_sync_logs_project_created ON sync_logs(project_id, created_at DESC);
       `
+    },
+    {
+      name: '066_org_join_codes_team_id',
+      sql: `
+        -- A join link can now also put the person into a team of its project.
+        ALTER TABLE org_join_codes ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES team_groups(id) ON DELETE SET NULL;
+      `
     }
   ];
 

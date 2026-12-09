@@ -60,12 +60,30 @@ export default function GoogleSheetImportModal({
     const [newSheetUrl, setNewSheetUrl] = useState<string | null>(null)
     const [preview, setPreview] = useState<PreviewData | null>(null)
     const [workspaceId, setWorkspaceId] = useState<string | null>(null)
+    // The project the sheet's tasks belong to. Required: a sheet connected
+    // without a project leaves its tasks outside every project, so they never
+    // reach the project's members or managers.
+    const [projects, setProjects] = useState<{ id: string; name: string }[]>([])
+    const [chosenProjectId, setChosenProjectId] = useState<string>(projectId || '')
 
     useEffect(() => {
         if (isOpen && step === 'select') {
             fetchSheets()
         }
     }, [isOpen, step])
+
+    useEffect(() => {
+        if (!isOpen || !organizationId) return
+        setChosenProjectId(projectId || '')
+        apiClient.get(`/projects?organization_id=${organizationId}`)
+            .then(res => {
+                const list = Array.isArray(res.data) ? res.data : (res.data?.projects || [])
+                setProjects(list.map((p: any) => ({ id: p.id, name: p.name })))
+                // Only one project: pick it for the user
+                if (!projectId && list.length === 1) setChosenProjectId(list[0].id)
+            })
+            .catch(() => setProjects([]))
+    }, [isOpen, organizationId, projectId])
 
     const fetchSheets = useCallback(async () => {
         setLoading(true)
@@ -147,6 +165,10 @@ export default function GoogleSheetImportModal({
 
     const handleConfirmSync = async () => {
         if (!selectedSheet || !workspaceId) return
+        if (!chosenProjectId) {
+            setError('Choose the project these tasks belong to.')
+            return
+        }
         setStep('syncing')
         setError(null)
         try {
@@ -154,7 +176,7 @@ export default function GoogleSheetImportModal({
                 sheetId: selectedSheet.id,
                 sheetName: selectedSheet.name,
                 teamId: teamId || undefined,
-                projectId: projectId || undefined
+                projectId: chosenProjectId
             })
             setStep('done')
         } catch (err: any) {
@@ -234,6 +256,33 @@ export default function GoogleSheetImportModal({
                                     </ol>
                                 </div>
                             </div>
+                            {/* Project (required) */}
+                            <div>
+                                <label htmlFor="wbs-project" className="block text-xs font-black uppercase tracking-widest text-gray-500 dark:text-slate-400 mb-2">
+                                    Project <span className="text-rose-500">*</span>
+                                </label>
+                                {projects.length === 0 ? (
+                                    <p className="text-sm font-medium text-rose-600 dark:text-rose-400">
+                                        This organization has no projects yet. Create a project first, then import its tasks.
+                                    </p>
+                                ) : (
+                                    <select
+                                        id="wbs-project"
+                                        value={chosenProjectId}
+                                        onChange={(e) => setChosenProjectId(e.target.value)}
+                                        className="w-full px-4 py-3 bg-gray-50 dark:bg-slate-800 border-2 border-gray-200 dark:border-slate-700 rounded-2xl text-slate-800 dark:text-slate-100 font-bold focus:outline-none focus:border-emerald-500"
+                                    >
+                                        <option value="">Choose the project these tasks belong to…</option>
+                                        {projects.map(p => (
+                                            <option key={p.id} value={p.id}>{p.name}</option>
+                                        ))}
+                                    </select>
+                                )}
+                                <p className="text-xs text-gray-400 dark:text-slate-500 mt-1.5">
+                                    Everyone in the project is assigned these tasks, including people who join later with the project&apos;s join link.
+                                </p>
+                            </div>
+
                             {/* Sync Mode Toggle */}
                             <div className="flex p-1 bg-gray-100 dark:bg-slate-800 rounded-2xl">
                                 <button
@@ -531,7 +580,7 @@ export default function GoogleSheetImportModal({
                             </button>
                             <button
                                 onClick={syncMode === 'url' ? handleUrlSync : () => handlePreview()}
-                                disabled={(syncMode === 'url' ? !pastedUrl : !selectedSheet) || loading}
+                                disabled={(syncMode === 'url' ? !pastedUrl : !selectedSheet) || !chosenProjectId || loading}
                                 className="flex items-center gap-3 px-8 py-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl disabled:opacity-30 disabled:grayscale font-black uppercase tracking-wider text-xs shadow-xl shadow-emerald-500/20 transition-all hover:-translate-y-1 active:scale-95 group"
                             >
                                 <span>{syncMode === 'url' ? 'Validate & Preview' : 'Preview Tasks'}</span>

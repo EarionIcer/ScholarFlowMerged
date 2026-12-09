@@ -339,6 +339,20 @@ export class WorkspaceSyncService {
       let tasksCreated = 0;
       let tasksUpdated = 0;
 
+      // Tasks that are new to the sheet's project in this sync: rows created
+      // now, plus existing rows that weren't in this project yet (the sheet was
+      // just linked to it). Everyone already in the project is assigned these
+      // below, the same rule join links apply to people who join later, so the
+      // order of "people join" and "tasks imported" doesn't matter.
+      const newToProject = new Set<string>();
+      if (sheet.project_id) {
+        const relinked = await query(
+          `SELECT id FROM sheet_tasks WHERE synced_sheet_id = $1 AND project_id IS DISTINCT FROM $2`,
+          [syncedSheetId, sheet.project_id]
+        );
+        relinked.rows.forEach((r: any) => newToProject.add(r.id));
+      }
+
       // Upsert each task
       for (const task of sheetTasks) {
         // Resolve parent_task_id from WBS
@@ -390,6 +404,7 @@ export class WorkspaceSyncService {
 
         if (result.rows[0]?.inserted) {
           tasksCreated++;
+          newToProject.add(dbTaskId);
         } else {
           tasksUpdated++;
         }
@@ -402,6 +417,26 @@ export class WorkspaceSyncService {
         [syncedSheetId, validRowIndexes]
       );
       const tasksDeleted = deleteResult.rowCount || 0;
+
+      // Assign the project's current members to tasks that are new to the
+      // project. Never overrides assignments made by hand on older tasks, and
+      // a failure here must not fail the sync.
+      if (sheet.project_id && newToProject.size > 0) {
+        try {
+          const assigned = await query(
+            `INSERT INTO task_assignees (task_id, user_id, assigned_by)
+             SELECT st.id, pm.user_id, pm.user_id
+             FROM sheet_tasks st
+             CROSS JOIN project_members pm
+             WHERE st.id = ANY($1::uuid[]) AND pm.project_id = $2
+             ON CONFLICT (task_id, user_id) DO NOTHING`,
+            [Array.from(newToProject), sheet.project_id]
+          );
+          logger.info(`Assigned project ${sheet.project_id} members to ${newToProject.size} new sheet task(s): ${assigned.rowCount || 0} assignment(s)`);
+        } catch (assignError: any) {
+          logger.warn(`Could not assign project members to new sheet tasks (non-fatal): ${assignError.message}`);
+        }
+      }
 
       // Update sync status
       await query(

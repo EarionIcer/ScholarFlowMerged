@@ -43,12 +43,16 @@ export default function AdminTeamView({ user, organization }: AdminTeamViewProps
   const [generatingRole, setGeneratingRole] = useState<string | null>(null)
   const [copiedCode, setCopiedCode] = useState<string | null>(null)
   const [joinProjectId, setJoinProjectId] = useState<string>('')
+  const [joinTeamId, setJoinTeamId] = useState<string>('')
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([])
+  const [teams, setTeams] = useState<{ id: string; name: string; project_id: string | null }[]>([])
+  const [joinLinkError, setJoinLinkError] = useState<string | null>(null)
 
   useEffect(() => {
     fetchMembers()
-    fetchJoinCodes()
+    fetchJoinCodes(true)
     fetchProjects()
+    fetchTeams()
   }, [organization.id])
 
   const fetchMembers = async () => {
@@ -89,7 +93,22 @@ export default function AdminTeamView({ user, organization }: AdminTeamViewProps
     } catch (_) {}
   }
 
-  const fetchJoinCodes = async () => {
+  const fetchTeams = async () => {
+    try {
+      const token = localStorage.getItem('token')
+      const res = await fetch(`${API_URL}/api/organizations/${organization.id}/team-groups`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      })
+      if (res.ok) {
+        const data = await res.json()
+        setTeams((data.teams || []).map((t: any) => ({ id: t.id, name: t.name, project_id: t.project_id || null })))
+      }
+    } catch (_) {}
+  }
+
+  // On first load, select the project/team of the newest link so the links
+  // already handed out stay visible.
+  const fetchJoinCodes = async (selectNewest = false) => {
     try {
       const token = localStorage.getItem('token')
       const res = await fetch(`${API_URL}/api/join-codes/${organization.id}`, {
@@ -97,13 +116,25 @@ export default function AdminTeamView({ user, organization }: AdminTeamViewProps
       })
       if (res.ok) {
         const data = await res.json()
-        setJoinCodes(data.codes || [])
+        const codes = data.codes || []
+        setJoinCodes(codes)
+        if (selectNewest && codes.length > 0) {
+          setJoinProjectId(codes[0].project_id || '')
+          setJoinTeamId(codes[0].team_id || '')
+        }
       }
     } catch (_) {}
   }
 
+  // The link shown for each role is the one matching the selected project and team
+  const linkFor = (role: string) =>
+    joinCodes.find(c => c.role === role && (c.project_id || '') === joinProjectId && (c.team_id || '') === joinTeamId)
+
+  const teamsForProject = teams.filter(t => joinProjectId && t.project_id === joinProjectId)
+
   const generateJoinCode = async (role: 'manager' | 'member') => {
     setGeneratingRole(role)
+    setJoinLinkError(null)
     try {
       const token = localStorage.getItem('token')
       const res = await fetch(`${API_URL}/api/join-codes`, {
@@ -113,13 +144,19 @@ export default function AdminTeamView({ user, organization }: AdminTeamViewProps
           organization_id: organization.id,
           role,
           label: `${role} link`,
-          project_id: joinProjectId || undefined
+          project_id: joinProjectId || undefined,
+          team_id: joinTeamId || undefined
         })
       })
       if (res.ok) {
         await fetchJoinCodes()
+      } else {
+        const data = await res.json().catch(() => ({}))
+        setJoinLinkError(data.error || "Couldn't create the link. Please try again.")
       }
-    } catch (_) {}
+    } catch (_) {
+      setJoinLinkError("Couldn't reach the server. Check your connection and try again.")
+    }
     setGeneratingRole(null)
   }
 
@@ -371,8 +408,7 @@ export default function AdminTeamView({ user, organization }: AdminTeamViewProps
                 value={joinProjectId}
                 onChange={e => {
                   setJoinProjectId(e.target.value)
-                  setJoinCodes([]) // reset codes so user re-generates with new project
-                  fetchJoinCodes()
+                  setJoinTeamId('')
                 }}
                 className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-600 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-400 text-gray-700 dark:text-gray-200"
               >
@@ -386,12 +422,44 @@ export default function AdminTeamView({ user, organization }: AdminTeamViewProps
                   Members who join will be added to this project automatically.
                 </p>
               )}
+
+              {/* Team selector — only teams of the chosen project */}
+              {joinProjectId && (
+                <div className="mt-3">
+                  <label className="text-xs font-medium text-gray-600 dark:text-gray-400 block mb-1">
+                    Auto-add to team (optional)
+                  </label>
+                  {teamsForProject.length === 0 ? (
+                    <p className="text-xs text-gray-500 dark:text-gray-400">This project has no teams yet.</p>
+                  ) : (
+                    <select
+                      value={joinTeamId}
+                      onChange={e => setJoinTeamId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-600 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-400 text-gray-700 dark:text-gray-200"
+                    >
+                      <option value="">No team</option>
+                      {teamsForProject.map(t => (
+                        <option key={t.id} value={t.id}>{t.name}</option>
+                      ))}
+                    </select>
+                  )}
+                  {joinTeamId && (
+                    <p className="text-xs text-blue-600 dark:text-blue-400 mt-1">
+                      People who join will also be added to this team. Make one link per team.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
+          )}
+
+          {joinLinkError && (
+            <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">{joinLinkError}</p>
           )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {(['manager', 'member'] as const).map(role => {
-              const existing = joinCodes.find(c => c.role === role)
+              const existing = linkFor(role)
               const joinUrl = existing ? `${window.location.origin}/join?code=${existing.code}` : null
               return (
                 <div key={role} className="border border-gray-200 dark:border-slate-600 rounded-xl p-4 bg-gray-50/50 dark:bg-slate-700/40">
@@ -406,7 +474,7 @@ export default function AdminTeamView({ user, organization }: AdminTeamViewProps
                   </div>
                   {existing?.project_name && (
                     <p className="text-xs text-blue-600 dark:text-blue-400 mb-2">
-                      → {existing.project_name}
+                      → {existing.project_name}{existing.team_name ? ` · ${existing.team_name}` : ''}
                     </p>
                   )}
                   {joinUrl ? (

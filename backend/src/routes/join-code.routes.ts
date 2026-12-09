@@ -12,6 +12,42 @@ const MAX_JOIN_NOTIFICATIONS = 5;
 // Finished (and archived) tasks are still assigned, but not announced
 const NOTIFY_SKIP_STATUSES = ['done', 'completed', 'archived'];
 
+/**
+ * Adds a signed-in user to a team (team_group_members), linked by user id and
+ * email. If the team already lists that email (e.g. from an imported roster),
+ * that row is linked to the account instead of adding a duplicate.
+ */
+async function addUserToTeam(teamId: string, userId: string): Promise<void> {
+  const userRow = await query(`SELECT name, email FROM users WHERE id = $1`, [userId]);
+  const user = userRow.rows[0];
+  if (!user) throw new Error('User not found');
+
+  const already = await query(
+    `SELECT id FROM team_group_members
+     WHERE team_group_id = $1 AND (user_id = $2 OR (email IS NOT NULL AND LOWER(email) = LOWER($3)))`,
+    [teamId, userId, user.email || '']
+  );
+  if (already.rows.length > 0) {
+    await query(`UPDATE team_group_members SET user_id = $2, updated_at = NOW() WHERE id = $1`, [already.rows[0].id, userId]);
+    return;
+  }
+
+  // member_number is MAX+1 per team; retry once if someone joined the same
+  // team at the same moment and took that number.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await query(
+        `INSERT INTO team_group_members (team_group_id, user_id, member_number, name, email, is_leader)
+         VALUES ($1, $2, (SELECT COALESCE(MAX(member_number), 0) + 1 FROM team_group_members WHERE team_group_id = $1), $3, $4, false)`,
+        [teamId, userId, user.name || user.email || 'Member', user.email || null]
+      );
+      return;
+    } catch (err: any) {
+      if (err?.code !== '23505' || attempt === 1) throw err;
+    }
+  }
+}
+
 /** Generate a random alphanumeric code */
 function generateCode(): string {
   return crypto.randomBytes(8).toString('hex').toUpperCase(); // 16 chars
@@ -36,11 +72,12 @@ router.get('/:orgId', authenticateToken, async (req: AuthRequest, res: Response)
 
     const result = await query(
       `SELECT jc.id, jc.code, jc.role, jc.label, jc.max_uses, jc.use_count,
-              jc.expires_at, jc.is_active, jc.created_at, jc.project_id,
-              u.name as created_by_name, p.name as project_name
+              jc.expires_at, jc.is_active, jc.created_at, jc.project_id, jc.team_id,
+              u.name as created_by_name, p.name as project_name, tg.name as team_name
        FROM org_join_codes jc
        LEFT JOIN users u ON jc.created_by = u.id
        LEFT JOIN projects p ON jc.project_id = p.id
+       LEFT JOIN team_groups tg ON jc.team_id = tg.id
        WHERE jc.organization_id = $1 AND jc.is_active = true
        ORDER BY jc.created_at DESC`,
       [orgId]
@@ -56,12 +93,15 @@ router.get('/:orgId', authenticateToken, async (req: AuthRequest, res: Response)
 /**
  * POST /api/join-codes
  * Create a join code (admin/manager only)
- * Body: { organization_id, role, label?, max_uses?, expires_in_days? }
+ * Body: { organization_id, role, label?, max_uses?, expires_in_days?, project_id?, team_id? }
+ * team_id: people who join with the link are also added to that team. If no
+ * project_id is given, the team's project is used.
  */
 router.post('/', authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.user?.id;
-    const { organization_id, role, label, max_uses, expires_in_days, project_id } = req.body;
+    const { organization_id, role, label, max_uses, expires_in_days, team_id } = req.body;
+    let { project_id } = req.body;
 
     if (!organization_id || !role) {
       return res.status(400).json({ error: 'organization_id and role are required' });
@@ -78,16 +118,31 @@ router.post('/', authenticateToken, async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'Admin or manager access required' });
     }
 
+    if (team_id) {
+      const team = await query(
+        `SELECT organization_id, project_id FROM team_groups WHERE id = $1`,
+        [team_id]
+      );
+      if (team.rows.length === 0 || team.rows[0].organization_id !== organization_id) {
+        return res.status(400).json({ error: 'That team is not in this organization' });
+      }
+      const teamProject = team.rows[0].project_id;
+      if (project_id && teamProject && teamProject !== project_id) {
+        return res.status(400).json({ error: 'That team belongs to a different project' });
+      }
+      project_id = project_id || teamProject || null;
+    }
+
     const code = generateCode();
     const expiresAt = expires_in_days
       ? new Date(Date.now() + expires_in_days * 24 * 60 * 60 * 1000)
       : null;
 
     const result = await query(
-      `INSERT INTO org_join_codes (organization_id, code, role, label, max_uses, created_by, expires_at, project_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING id, code, role, label, max_uses, use_count, expires_at, is_active, created_at, project_id`,
-      [organization_id, code, role, label || null, max_uses || null, userId, expiresAt, project_id || null]
+      `INSERT INTO org_join_codes (organization_id, code, role, label, max_uses, created_by, expires_at, project_id, team_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING id, code, role, label, max_uses, use_count, expires_at, is_active, created_at, project_id, team_id`,
+      [organization_id, code, role, label || null, max_uses || null, userId, expiresAt, project_id || null, team_id || null]
     );
 
     logger.info(`Join code created for org ${organization_id} with role ${role} by user ${userId}`);
@@ -146,10 +201,11 @@ router.post('/redeem', authenticateToken, async (req: AuthRequest, res: Response
     }
 
     const codeRow = await query(
-      `SELECT jc.*, o.name as org_name, p.name as project_name
+      `SELECT jc.*, o.name as org_name, p.name as project_name, tg.name as team_name
        FROM org_join_codes jc
        JOIN organizations o ON jc.organization_id = o.id
        LEFT JOIN projects p ON jc.project_id = p.id
+       LEFT JOIN team_groups tg ON jc.team_id = tg.id
        WHERE jc.code = $1 AND jc.is_active = true`,
       [code.toUpperCase()]
     );
@@ -251,6 +307,20 @@ router.post('/redeem', authenticateToken, async (req: AuthRequest, res: Response
       }
     }
 
+    // Add to the link's team, if it has one
+    let joinedTeam: { id: string; name: string } | null = null;
+    if (jc.team_id) {
+      try {
+        await addUserToTeam(jc.team_id, userId!);
+        joinedTeam = { id: jc.team_id, name: jc.team_name };
+        logger.info(`User ${userId} added to team ${jc.team_id} via join code`);
+      } catch (teamError) {
+        // Joining the organization and project still counts; an admin can add
+        // the person to the team by hand.
+        logger.error(`Join succeeded but adding user ${userId} to team ${jc.team_id} failed:`, teamError);
+      }
+    }
+
     // Increment use count; deactivate if max reached
     await query(
       `UPDATE org_join_codes SET use_count = use_count + 1,
@@ -264,7 +334,8 @@ router.post('/redeem', authenticateToken, async (req: AuthRequest, res: Response
     return res.json({
       success: true,
       organization: { id: jc.organization_id, name: jc.org_name, role: jc.role },
-      project: jc.project_id ? { id: jc.project_id, name: jc.project_name } : null
+      project: jc.project_id ? { id: jc.project_id, name: jc.project_name } : null,
+      team: joinedTeam
     });
   } catch (error) {
     logger.error('Error redeeming join code:', error);
