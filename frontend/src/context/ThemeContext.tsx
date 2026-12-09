@@ -41,10 +41,11 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
 
 export function useThemeMode() {
     const context = useContext(ThemeContext)
-    if (context === undefined) {
-        throw new Error('useThemeMode must be used within a ThemeProvider')
-    }
-    return context
+    // The root layout mounts the ThemeProvider from '@/contexts/ThemeContext'
+    // (plural), not this one, so pages using this hook (e.g. /tasks/[id]) have
+    // no provider above them. Throwing here crashed those pages; this
+    // provider only ever supplies professional mode, so fall back to that.
+    return context ?? { isProfessionalMode: true }
 }
 
 // Helper labels - now just returns professional labels

@@ -5,6 +5,82 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased] — 2026-12-09 · Imported Tasks Reach the Project; Team Option on Join Links
+
+### Sheet Import — Tasks Must Belong to a Project
+
+**Problem**
+A Google Sheet imported from the Boards page was stored without a project (that
+modal only sent the selected team, and the Tasks page only sent a project when one
+was picked in its filter). Its tasks belonged to no project, so the project showed
+0 tasks, join links had nothing to assign, members saw nothing and managers scoped
+to the project could not see them. Tasks imported after people had joined were never
+assigned to them either, because join links only assign tasks that already exist.
+
+**Changed**
+- `frontend/src/components/tasks/GoogleSheetImportModal.tsx` — a project is now
+  required (picker, preselected from the Tasks page filter, auto-picked when the
+  organization has one project); Preview/Confirm stay disabled until one is chosen.
+- `backend/src/services/workspace.service.ts` — `syncSheet()`: when the sheet belongs
+  to a project, everyone already in that project is assigned the tasks that are new to
+  it in this sync (rows created now, or existing rows just linked to the project).
+  Older tasks keep their hand-made assignments; failures only log.
+
+**Data fix (one-off, applied 2026-12-09)**
+The sheet imported on 2026-12-07 (17 tasks) was linked to the project its join links
+point to, and that project's 8 members were assigned those tasks (135 new assignments).
+
+### Join Links — Optional Team
+
+**Problem**
+Join links could add people to an organization and project but never to a team, so
+everyone who joined showed up in no team.
+
+**Changed**
+- `backend/src/services/migration.service.ts` — migration `066_org_join_codes_team_id`
+  adds `org_join_codes.team_id`.
+- `backend/src/routes/join-code.routes.ts` — create accepts `team_id` (must be a team of
+  this organization and of the chosen project; the team's project is used when none is
+  given). Redeem adds the person to that team, linked by user id and email; if the team
+  already lists their email (e.g. an imported roster) that row is linked instead of
+  duplicated. A team failure only logs, so joining still succeeds.
+- `frontend/src/components/team/AdminTeamView.tsx` — Roster → Join Links has an
+  "Auto-add to team" picker for the selected project's teams. Each role shows the link
+  that matches the selected project and team (one link per team), the newest link's
+  project/team is selected on load, and creation errors are shown.
+
+**Result**
+Imported tasks land in their project and reach its members whatever order people
+join and tasks are imported in, and a team's join link puts new people straight into
+that team.
+
+---
+
+## [Unreleased] — 2026-12-09 · Fix Error When Clicking a Task Notification
+
+### Notifications — Clicking a Task Notification Showed an Error
+
+**Problem**
+Clicking a notification opened `/tasks/:id`, and that page crashed on load: it called
+`useThemeMode()` from `@/context/ThemeContext`, whose provider is never mounted (the
+root layout uses `@/contexts/ThemeContext`), so the hook threw "useThemeMode must be
+used within a ThemeProvider".
+
+**Fixed**
+- `frontend/src/components/notifications/NotificationBell.tsx` — clicking a notification
+  marks it read and opens the Tasks page (`/tasks`) again, as before the re-test
+  refactoring, instead of the standalone task page (no app navigation, Delete shown to
+  everyone). It no longer waits for the server before navigating.
+- `frontend/src/context/ThemeContext.tsx` — `useThemeMode()` falls back to professional
+  mode (the only value its provider ever supplied) instead of throwing, so `/tasks/:id`
+  opened directly shows the task, or "Task Not Found", rather than crashing.
+
+**Result**
+Clicking a "New Task Assigned" or comment notification marks it read and opens the
+Tasks page without an error.
+
+---
+
 ## [Unreleased] — 2026-12-08 · Notify Members About Tasks They Get When Joining
 
 ### Join Codes — "New Task Assigned" Alerts on Join
